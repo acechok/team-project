@@ -1,0 +1,65 @@
+# =====================================================================
+# BCP 部署覆盖层（模板）
+# ---------------------------------------------------------------------
+# 本文件由 start.cmd 在每次启动时渲染为 runtime\patch.yml（占位符
+# @@...@@ 会被替换为部署根目录与 config.cmd 中的实际值）。
+# 请编辑 config.cmd，不要直接编辑渲染产物。
+# =====================================================================
+
+# 电子数据分析 Python 引擎：解释器 + 数据目录 + 模型端点
+- id: bcp-data-service
+  config:
+    # 包内 Python 解释器（embeddable 3.13，绝对路径，随包分发）
+    pythonExecutable: '@@ROOT@@runtime\python\python.exe'
+    engineEnv:
+      # Python 引擎的读写目录（部署包 data/ 下，首启自动创建）
+      BCP_WORK_DIR: '@@ROOT@@data\workspace'
+      BCP_UPLOAD_DIR: '@@ROOT@@data\uploads'
+      BCP_LOG_DIR: '@@ROOT@@data\logs'
+      # OpenAI 兼容端点：引擎客户端自行拼接 /chat/completions，此处只写到域名
+      LLM_API_URL: '@@LLM_API_URL@@'
+      LLM_API_KEY: '@@LLM_API_KEY@@'
+      LLM_MODEL: '@@LLM_MODEL@@'
+      # 会话聊天路由的基础 URL（bcp 服务把它镜像进宿主 llm-pi-ai，
+      # 模型配置页因此可以运行时增删会话模型而不被本补丁锁死）
+      LLM_CHAT_BASE_URL: '@@LLM_CHAT_BASE_URL@@'
+      # 会话聊天路由的真实窗口/输出上限（config.cmd 里填网关真实值；
+      # 不填时代码回落 131072/32768 的宽松默认）
+      LLM_CHAT_CONTEXT_LENGTH: '@@LLM_CHAT_CONTEXT_LENGTH@@'
+      LLM_CHAT_MAX_TOKENS: '@@LLM_CHAT_MAX_TOKENS@@'
+      # 会话聊天路由引用的凭证名（start.cmd 以环境变量注入其值）
+      LLM_CHAT_KEY_ENV: 'DEEPSEEK_API_KEY'
+
+# （llm-pi-ai 不再由本补丁声明：补丁条目会被宿主视为覆盖锁定、禁止运行时
+#  写入，模型配置页就无法增删会话模型。DeepSeek 基础路由由 bcp 服务从上面
+#  engineEnv 的 LLM_CHAT_* 值在启动时镜像写入，会话模型管理统一走配置页。）
+
+# 固定入口 token：config.cmd 设置 BCP_LAUNCH_TOKEN 后，/connect?token= 的
+# 一次性令牌在重启之间保持不变（内网每日关机重启场景，收藏夹里的入口 URL
+# 永久有效）。留空则维持宿主默认行为：每次启动随机生成。
+# 该行按 id 覆盖 web-app 基座的 connection 行，config 整体替换——必须重述
+# trustedHosts（start.cmd 的 --trusted-host 旗标经 webStartup 服务传入）。
+- id: connection
+  config:
+    trustedHosts: !!js ctx.webStartup.trustedHosts
+    launchToken: !!js process.env.BCP_LAUNCH_TOKEN || undefined
+
+# 电子数据分析系统主界面导航：品牌、五项侧栏导航（智能对话/案件库/关系图谱/
+# 证据数据中心/案件分析报告）与占位/跳转面板。
+- insert:
+    - id: ui-forensics-nav
+      name: '@deepseek-ai/dsh-client-ui-forensics-nav'
+
+# 隐藏基座自带的全局面板，保留五项导航的干净侧栏。
+- id: ui-plugin-manager
+  disabled: true
+
+- id: ui-schedule
+  disabled: true
+
+# 多用户改造：DeepSeek 云账号体系在内网无意义，停用它（连带「意见反馈」），
+# 由 ui-forensics-nav 注册自有 settings.launcher（修改密码 / 退出登录）。
+# （该客户端条目必须停用：它与我们注入的 AccountLauncher 抢占 settings 槽位，
+#   同时激活会让 forensics-nav 在 web boot 阶段激活失败、整页卡在 harness 空屏。）
+- id: ui-settings-account
+  disabled: true

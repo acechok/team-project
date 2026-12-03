@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>bcp分析工具 · 登录</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    background:
+      radial-gradient(1200px 600px at 50% -10%, #e8f0fe 0%, transparent 60%),
+      linear-gradient(180deg, #f6f8fb 0%, #eef1f6 100%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 20px; padding: 24px; color: #0f172a;
+  }
+  .card {
+    width: 380px; background: #fff; border: 1px solid rgba(15, 23, 42, .08);
+    border-radius: 16px; padding: 36px 32px 28px;
+    box-shadow: 0 12px 40px rgba(15, 23, 42, .08);
+    display: flex; flex-direction: column; align-items: stretch;
+  }
+  .badge {
+    width: 56px; height: 56px; border-radius: 16px; margin: 0 auto 18px;
+    background: linear-gradient(135deg, #2563eb, #1d4ed8);
+    display: flex; align-items: center; justify-content: center; color: #fff;
+  }
+  .badge svg { width: 30px; height: 30px; }
+  h1 { font-size: 20px; text-align: center; letter-spacing: .5px; }
+  .sub { margin-top: 8px; font-size: 13px; color: #64748b; text-align: center; }
+  form { display: flex; flex-direction: column; gap: 14px; margin-top: 24px; }
+  label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #334155; }
+  input {
+    height: 40px; border: 1px solid #d7dee8; border-radius: 9px; padding: 0 12px;
+    font-size: 14px; outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, .15); }
+  .error { min-height: 18px; font-size: 13px; color: #dc2626; }
+  button[type="submit"] {
+    height: 42px; border: none; border-radius: 9px; cursor: pointer;
+    background: #2563eb; color: #fff; font-size: 15px; letter-spacing: 6px; text-indent: 6px;
+    transition: background .15s, opacity .15s;
+  }
+  button[type="submit"]:hover { background: #1d4ed8; }
+  button[type="submit"]:disabled { opacity: .6; cursor: default; }
+  .foot { width: 380px; text-align: center; font-size: 12px; color: #94a3b8; line-height: 1.7; }
+  .hidden { display: none !important; }
+  .compat {
+    width: 380px; border: 1px solid #f59e0b; background: #fffbeb; color: #92400e;
+    border-radius: 10px; padding: 10px 14px; font-size: 12.5px; line-height: 1.7;
+    display: none;
+  }
+</style>
+</head>
+<body>
+  <div class="compat" id="compatBanner">
+    当前浏览器内核过旧，登录后可能出现页面空白或功能异常。请改用
+    Chrome / Edge 90+、Firefox 90+ 或国产浏览器的「极速模式」（Chromium 内核）。
+  </div>
+  <div class="card">
+    <div class="badge">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.3 3.6-5.5 8-5.5s8 2.2 8 5.5"/>
+      </svg>
+    </div>
+    <h1>电子数据分析系统</h1>
+    <p class="sub" id="subTitle">请使用分配的账号登录</p>
+
+    <form id="loginForm" autocomplete="off">
+      <label>用户名
+        <input id="lpUser" type="text" required autofocus autocomplete="username">
+      </label>
+      <label>密码
+        <input id="lpPass" type="password" required autocomplete="current-password">
+      </label>
+      <p class="error" id="lpError"></p>
+      <button type="submit" id="lpSubmit">登录</button>
+    </form>
+
+    <form id="forceForm" class="hidden" autocomplete="off">
+      <label>新密码（至少 8 位，两类字符）
+        <input id="fpNew" type="password" required minlength="8" autocomplete="new-password">
+      </label>
+      <label>确认新密码
+        <input id="fpAgain" type="password" required minlength="8" autocomplete="new-password">
+      </label>
+      <p class="error" id="fpError"></p>
+      <button type="submit" id="fpSubmit">确认修改</button>
+    </form>
+  </div>
+  <p class="foot">首次部署请使用管理员打印的初始密码登录 admin 账号<br>版本 <span id="verText">…</span></p>
+
+<script>
+'use strict';
+(function () {
+  // 旧内核预警：主界面依赖 ES2018+/fetch/AbortController/CSS grid。缺任何
+  // 一项就在登录页给出明确提示，而不是让用户进去后面对白屏。
+  // IE 与内置 IE 内核的国产浏览器完全没有 fetch，直接走 catch 分支。
+  function checkCompat() {
+    try {
+      var ok = typeof window.fetch === 'function'
+        && typeof window.Promise === 'function'
+        && typeof window.URLSearchParams === 'function'
+        && typeof window.AbortController === 'function'
+        && typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+          ? CSS.supports('display', 'grid')
+          : false
+      if (!ok) document.getElementById('compatBanner').style.display = 'block'
+    } catch (e) {
+      try { document.getElementById('compatBanner').style.display = 'block' } catch (e2) { /* 无所谓 */ }
+    }
+  }
+  checkCompat()
+
+  // 登录后的家：**个人化案件管理页** /bcp/<username>/cases（阶段三，§C）。
+  // 旧地址 /bcp/cases 已 302 到个人化路径（未登录时经 /bcp/login?next= 兜回
+  // 这里），next 参数照旧优先。用户名在登录/探测成功后由 proceed() 现场替换
+  // HOME 占位——取不到用户名（旧内核/接口异常）时退回 /bcp/cases，服务端
+  // 会把它 302 到登录页再兜回来，形成可用的闭环。
+  var HOME = '/bcp/cases'
+  var PERSONAL_HOME = '/bcp/__USER__/cases'
+  var nextUrl = safeNext()
+  var me = null
+
+  function safeNext() {
+    var raw = new URLSearchParams(location.search).get('next') || ''
+    try {
+      var url = new URL(raw, location.origin)
+      // 只回跳同源地址，防开放重定向。
+      if (url.origin !== location.origin) return HOME
+      // 登录后的默认落点是**案件管理页**（一级页），不是宿主外壳：三界面架构
+      // = 登录页 / 案件管理页 / 案件信息页，各自有独立 URL，靠整页导航隔离。
+      if (url.pathname === '/' || url.pathname === '') return HOME
+      return url.pathname + url.search + url.hash
+    } catch (e) {
+      return HOME
+    }
+  }
+
+  /** 有用户名时把默认落点换成个人化地址；next 显式指定了目标则不覆盖。 */
+  function resolveLanding() {
+    var name = me && me.username ? String(me.username) : ''
+    if (!name || name.indexOf('__USER__') >= 0) return nextUrl
+    // next 是服务端给的兜回地址（/bcp/login?next=… 形态里带的原始地址），
+    // 显式 next 尊重之；只有默认 HOME（/bcp/cases）才替换成个人化路径。
+    if (nextUrl !== HOME) return nextUrl
+    return PERSONAL_HOME.replace('__USER__', encodeURIComponent(name))
+  }
+
+  async function callApi(name, init) {
+    var response = await fetch('/bcp/api/' + name, init)
+    var payload = {}
+    try { payload = await response.json() } catch (e) { payload = {} }
+    if (!response.ok || (payload && payload.error)) {
+      var message = payload && payload.error && payload.error.message
+      throw new Error(message || ('请求失败（HTTP ' + response.status + '）'))
+    }
+    return payload
+  }
+
+  function postJson(name, body) {
+    return callApi(name, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    })
+  }
+
+  function setError(id, text) { document.getElementById(id).textContent = text || '' }
+
+  function showLogin() {
+    document.getElementById('subTitle').textContent = '请使用分配的账号登录'
+    document.getElementById('forceForm').classList.add('hidden')
+    document.getElementById('loginForm').classList.remove('hidden')
+    var user = document.getElementById('lpUser')
+    if (user) user.focus()
+  }
+
+  function showForce() {
+    document.getElementById('subTitle').textContent = '安全要求：首次登录必须设置新密码'
+    document.getElementById('loginForm').classList.add('hidden')
+    document.getElementById('forceForm').classList.remove('hidden')
+    var fresh = document.getElementById('fpNew')
+    if (fresh) fresh.focus()
+  }
+
+  // 登录切换防线：同一浏览器 A 退出、B 登录后，B 的首帧绝不能看到 A 的
+  // 任何快照与痕迹。清空本系统全部 storage 残留——数据快照（caseList /
+  // dataView）、案件与页签记忆（lastCase / caseTab:* / pendingRecord /
+  // handoff:*）、跨页一次性传词（clueQ 等）与导入目录记忆。UI 偏好
+  // （rail 折叠）一并重置，代价可忽略；隐私模式下 storage 可能整体禁用，
+  // 尽力而为不阻断登录流程。
+  function purgeSessionResidue() {
+    try {
+      var dead = []
+      for (var i = 0; i < sessionStorage.length; i++) {
+        var k = sessionStorage.key(i)
+        if (k && k.indexOf('bcp:') === 0) dead.push(k)
+      }
+      for (var j = 0; j < dead.length; j++) sessionStorage.removeItem(dead[j])
+      var deadLocal = ['bcp:clueQ', 'bcp:moneyQ', 'bcp:chainQ', 'bcp:lastDir']
+      for (var m = 0; m < deadLocal.length; m++) localStorage.removeItem(deadLocal[m])
+    } catch (e) { /* storage 不可用：跳过 */ }
+  }
+
+  function proceed() {
+    purgeSessionResidue()
+    location.replace(resolveLanding())
+  }
+
+  /** 会话已就绪则直接走；待改密停在改密表单。 */
+  function route() {
+    if (me && !me.must_change_password) { proceed(); return }
+    if (me && me.must_change_password) { showForce(); return }
+    showLogin()
+  }
+
+  document.getElementById('loginForm').addEventListener('submit', function (event) {
+    event.preventDefault()
+    var button = document.getElementById('lpSubmit')
+    var username = document.getElementById('lpUser').value.trim()
+    var password = document.getElementById('lpPass').value
+    if (!username || !password) { setError('lpError', '请输入用户名和密码'); return }
+    button.disabled = true
+    button.textContent = '登录中…'
+    setError('lpError', '')
+    postJson('auth/login', { username: username, password: password }).then(function (payload) {
+      me = (payload && payload.user) || null
+      button.disabled = false
+      button.textContent = '登录'
+      route()
+    }).catch(function (error) {
+      button.disabled = false
+      button.textContent = '登录'
+      setError('lpError', (error && error.message) || '登录失败')
+      document.getElementById('lpPass').value = ''
+      document.getElementById('lpPass').focus()
+    })
+  })
+
+  document.getElementById('forceForm').addEventListener('submit', function (event) {
+    event.preventDefault()
+    var fresh = document.getElementById('fpNew').value
+    if (fresh !== document.getElementById('fpAgain').value) {
+      setError('fpError', '两次输入的新密码不一致')
+      return
+    }
+    var button = document.getElementById('fpSubmit')
+    button.disabled = true
+    button.textContent = '提交中…'
+    setError('fpError', '')
+    postJson('auth/password', { oldPassword: '', newPassword: fresh }).then(function () {
+      proceed()
+    }).catch(function (error) {
+      button.disabled = false
+      button.textContent = '确认修改'
+      var message = (error && error.message) || '修改失败'
+      if (message.indexOf('登录') >= 0 || message.indexOf('401') >= 0) {
+        me = null
+        showLogin()
+        return
+      }
+      setError('fpError', message)
+    })
+  })
+
+  // 启动：先探测会话——已登录直接走，待改密进改密表单，未登录停在登录表单。
+  fetch('/bcp/api/auth/me', { headers: { accept: 'application/json' } }).then(function (response) {
+    if (response.status === 401) return null
+    return response.json().catch(function () { return {} })
+  }).then(function (payload) {
+    me = (payload && payload.user) || null
+    route()
+  }).catch(function () {
+    route()
+  })
+
+  // 版本号：端点匿名可读，部署验证时未登录即可核对。失败静默保留占位符。
+  fetch('/bcp/api/version', { headers: { accept: 'application/json' } }).then(function (response) {
+    if (!response.ok) return null
+    return response.json().catch(function () { return null })
+  }).then(function (payload) {
+    var v = payload && payload.version
+    if (v) document.getElementById('verText').textContent = 'v' + v
+  }).catch(function () { /* 占位符保持原样即可 */ })
+})()
+</script>
+</body>
+</html>

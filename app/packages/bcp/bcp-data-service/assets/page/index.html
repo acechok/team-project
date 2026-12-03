@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>电子数据分析系统 · 证据数据中心</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/bcp/app.css">
+  <link rel="stylesheet" href="/bcp/cases.css">
+  <link rel="stylesheet" href="/bcp/browse.css">
+  <link rel="stylesheet" href="/bcp/clues.css">
+  <!-- 独立页导航栏样式放在最后：它只管 body 留白与 .rr-* ，越晚越不会被
+       各页的布局规则覆盖（顺序有意义，勿上移）。 -->
+  <link rel="stylesheet" href="/bcp/rail.css">
+</head>
+<body>
+  <div id="app"></div>
+
+  <div id="import-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card narrow">
+      <header>
+        <h3>导入检材</h3>
+        <button class="icon-btn" id="import-close" type="button" title="关闭">&times;</button>
+      </header>
+      <div class="modal-body">
+        <label class="field">检材绝对路径
+          <input id="import-path" type="text" placeholder="D:\case\137-xxx.zip" autocomplete="off">
+        </label>
+        <label class="field">名称（可选）
+          <input id="import-name" type="text" placeholder="默认取文件名" autocomplete="off">
+        </label>
+        <p class="muted">解析在服务端进行，大包可能耗时数分钟；期间请不要关闭页面。</p>
+        <button id="import-submit" type="button">开始解析</button>
+        <div id="import-status" class="muted"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 添加检材：服务端目录选择 / 本地文件上传，两条路殊途同归到 prepare -->
+  <div id="pickModal" class="ck-mask" role="dialog" aria-modal="true" aria-labelledby="pkTitle">
+    <div class="ck-modal pk-modal">
+      <div class="ck-modal-head">
+        <h2 id="pkTitle">添加检材</h2>
+        <button class="x" id="pkClose" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="ck-modal-body pk-body">
+        <div class="pk-tabs">
+          <button class="pk-tab on" id="pkTabLocal" type="button">本地文件</button>
+          <button class="pk-tab" id="pkTabServer" type="button">服务器目录</button>
+          <span class="pk-tab-note" id="pkTabNote">浏览你正在使用的这台电脑上的文件</span>
+        </div>
+        <div id="pkLocalPane">
+          <div id="pkDrop" class="pk-drop" role="button" tabindex="0" aria-label="选择或拖入 BCP 包">
+            <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V5"/><path d="m6 11 6-6 6 6"/><path d="M4 19h16"/></svg>
+            <p class="pk-drop-title">把 BCP 包拖到这里，或点击选择文件</p>
+            <p class="pk-drop-sub">支持 .zip / .bcp / .tar，上限 4GB</p>
+          </div>
+        </div>
+        <div id="pkServerPane" class="hidden">
+          <div class="pk-roots" id="pkRoots"></div>
+          <div class="pk-pathbar">
+            <input id="pkPath" class="mono" type="text" spellcheck="false" placeholder="选择目录，或粘贴检材所在路径后回车" autocomplete="off">
+          </div>
+          <div class="pk-list" id="pkList"></div>
+        </div>
+      </div>
+      <div class="pk-picked" id="pkPicked"><span class="muted">未选择文件</span></div>
+      <div class="ck-modal-foot">
+        <button class="ck-btn" type="button" id="pkBrowseBtn" title="从本机选择 .zip / .bcp 包上传到服务器">选择本地文件…</button>
+        <span class="pk-flex"></span>
+        <button class="ck-btn" type="button" id="pkCancel">取消</button>
+        <button class="ck-btn ck-btn-primary" type="button" id="pkSubmit" disabled>开始解析</button>
+      </div>
+      <input id="pkFile" type="file" accept=".zip,.bcp,.tar" class="hidden">
+      <div id="pkUploadBar" class="pk-upbar hidden">
+        <div class="pk-upbar-fill" id="pkUploadFill"></div>
+        <span id="pkUploadText" class="pk-upbar-text">上传中 0%</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 创建 / 编辑案件 -->
+  <div id="caseModal" class="ck-mask" role="dialog" aria-modal="true" aria-labelledby="caseFormTitle">
+    <div class="ck-modal">
+      <div class="ck-modal-head">
+        <h2 id="caseFormTitle">创建案件</h2>
+        <button class="x" id="cfClose" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <form id="caseForm" autocomplete="off">
+        <div class="ck-modal-body">
+          <div class="ck-f">
+            <label for="cfName">案件名称<em>*</em></label>
+            <input id="cfName" type="text" placeholder="请输入案件名称" required>
+          </div>
+          <div class="ck-f">
+            <label for="cfNo">案件编号<span class="counter" id="cfCount">0 / 24</span></label>
+            <input id="cfNo" class="mono" type="text" maxlength="24" placeholder="留空按创建时间自动生成">
+            <div class="hint">按创建时间自动生成，可手动修改</div>
+          </div>
+          <div class="ck-f">
+            <label for="cfType">案件类型</label>
+            <select id="cfType">
+              <option value="">未分类</option>
+              <option>电信网络诈骗</option>
+              <option>侵犯公民个人信息</option>
+              <option>网络赌博</option>
+              <option>涉毒</option>
+              <option>涉黄</option>
+              <option>网络传销</option>
+              <option>黑客攻击</option>
+              <option>洗钱</option>
+              <option>其他</option>
+            </select>
+          </div>
+          <div class="ck-f">
+            <label for="cfInvestigator">调查人员</label>
+            <input id="cfInvestigator" type="text" placeholder="请输入调查人员姓名">
+          </div>
+          <div class="ck-f">
+            <label for="cfPath">保存位置</label>
+            <input id="cfPath" class="mono" type="text" placeholder="留空使用默认证据目录">
+            <div class="hint">检材解析产物的存放根目录</div>
+          </div>
+          <div class="ck-f">
+            <label for="cfDesc">案件描述</label>
+            <textarea id="cfDesc" placeholder="简要说明案件情况（可空）"></textarea>
+          </div>
+        </div>
+        <div class="ck-modal-foot">
+          <button class="ck-btn" type="button" id="cfCancel">取消</button>
+          <button class="ck-btn ck-btn-primary" type="submit" id="cfSubmit">确认创建</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 删除案件确认 -->
+  <div id="caseDeleteModal" class="ck-mask" role="dialog" aria-modal="true" aria-labelledby="caseDeleteTitle">
+    <div class="ck-modal narrow">
+      <div class="ck-modal-head">
+        <h2 id="caseDeleteTitle">删除案件</h2>
+        <button class="x" id="caseDeleteClose" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="ck-modal-body">
+        <div id="caseDeleteBody"></div>
+      </div>
+      <div class="ck-modal-foot">
+        <button class="ck-btn" type="button" id="caseDeleteCancel">取消</button>
+        <button class="ck-btn ck-btn-danger" type="button" id="caseDeleteConfirm">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除检材确认 -->
+  <div id="taskDeleteModal" class="ck-mask" role="dialog" aria-modal="true" aria-labelledby="taskDeleteTitle">
+    <div class="ck-modal narrow">
+      <div class="ck-modal-head">
+        <h2 id="taskDeleteTitle">删除检材</h2>
+        <button class="x" id="tdClose" type="button" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="ck-modal-body">
+        <div id="tdBody"></div>
+      </div>
+      <div class="ck-modal-foot">
+        <button class="ck-btn" type="button" id="tdCancel">取消</button>
+        <button class="ck-btn ck-btn-danger" type="button" id="tdConfirm">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast off"></div>
+  <button class="back-top" id="backTop" type="button" title="回到顶部" aria-label="回到顶部"></button>
+  <!-- P2：全部脚本 defer——HTML 解析不被脚本阻塞，八个脚本按序在 DOM 就绪后
+       执行（router/rail/app/auth 的初始化顺序不变，defer 保序）。页面首绘
+       提前一个脚本下载串的时长；脚本本身仍是 304 命中，二次进入零下载。 -->
+  <script defer src="/bcp/router.js"></script>
+  <!-- 侧栏紧跟 router.js：它同步给 body 加左侧留白，晚于页面脚本就会先铺满
+       再被挤窄（闪一帧）。宿主内嵌时它自己返回，不画第二条款。 -->
+  <script defer src="/bcp/rail.js"></script>
+  <script defer src="/bcp/app.js"></script>
+  <script defer src="/bcp/auth.js"></script>
+  <script defer src="/bcp/cases.js"></script>
+  <script defer src="/bcp/case.js"></script>
+  <script defer src="/bcp/browse.js"></script>
+  <script defer src="/bcp/clues.js"></script>
+</body>
+</html>

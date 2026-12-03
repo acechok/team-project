@@ -1,0 +1,40 @@
+# === 第三方二进制资产（612MB，从部署包获取，不入库）===
+app/packages/bcp/bcp-data-service/assets/engine/
+
+# === 归档 zip（大文件，不入库）===
+*.zip
+
+# === 部署包运行时产物 ===
+.backup-*/
+_cleanup-snapshots/
+dsh-home/
+runtime/
+data/
+.sessions/
+.storages/
+
+# === 通用依赖与构建产物 ===
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# === 环境与密钥（绝不提交）===
+.env
+.env.*
+!.env.example
+*.p12
+*.key
+
+# === 编辑器 / 系统 ===
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

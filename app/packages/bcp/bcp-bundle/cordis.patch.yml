@@ -1,0 +1,37 @@
+# The dsh-bcp bundle patch: the BCP electronic-evidence platform over dsh-base
+# and dsh-web-app. Applied after the web patch, so its rows may override
+# earlier layers by id (the last write per row wins).
+#
+# The ENGINE SERVICE belongs to the host plane: the evidence-center pages and
+# every preset's tools read it through `ctx.bcp`. Model-facing BCP tools belong
+# to the `bcp` agent preset in `presets/bcp.patch.yml`, not to this file, so a
+# deployment decides which agents receive them.
+
+- insert:
+    - id: bcp-data-service
+      name: '@deepseek-ai/dsh-bcp-data-service'
+      config:
+        # Windows deployments state 'python'; everywhere else 'python3'.
+        # Quoted so the ternary's `: ` is not read as a YAML mapping separator.
+        pythonExecutable: !!js "process.env.DSH_BCP_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3')"
+        # The bridge script and vendored engine resolve to this package's own
+        # `assets/` by omission; override only to point at another copy.
+        requestTimeoutMs: 30000
+        graceMs: 5000
+        captureBytes: 1048576
+        # The intranet model endpoint and key the Python engine reads. Fill at
+        # deployment time; the engine inherits the scrubbed parent environment
+        # for everything else. Example config for an intranet deployment:
+        # engineEnv:
+        #   BCP_WORK_DIR: '/data/dsh-bcp/workspace'
+        #   BCP_UPLOAD_DIR: '/data/dsh-bcp/uploads'
+        #   BCP_LOG_DIR: '/data/dsh-bcp/logs'
+        #   LLM_API_URL: 'http://your-intranet-deepseek/v1/chat/completions'
+        #   LLM_API_KEY: 'your-key-here'
+        #   LLM_MODEL: 'deepseek-v3'
+        engineEnv: {}
+
+# The default preset for sessions created later. Overrides the web patch's row.
+- id: agent-preset-registry
+  config:
+    default: bcp
