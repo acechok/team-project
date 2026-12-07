@@ -78,6 +78,8 @@ export type BcpErrorCode =
   | 'task_not_found'
   | 'case_not_found'
   | 'record_not_found'
+  /** 检材引用了媒体但包内没有落地文件：内容未随检材提供，不等于不存在。 */
+  | 'media_unavailable'
   | 'clue_not_found'
   | 'job_not_found'
   | 'forbidden'
@@ -379,11 +381,57 @@ export interface ScopeTask {
 export interface ChatPlatform {
   app_code: string
   app_name: string
+  /** **进了会话树**的消息条数；不等于该应用的全部聊天行，见 chat_total。 */
   total_messages: number
   /** Distinct local accounts (B040002) that used this App. */
   account_count: number
   /** Conversations (friend chats + groups) under this App. */
   conversation_count?: number
+  /** 该应用的聊天行总数（020500+020600），= total_messages + unattributed_messages。 */
+  chat_total?: number
+  /** 挂不到任何会话的条数：采集端没记对方账号/群ID，会话视图看不到它们。 */
+  unattributed_messages?: number
+}
+
+/** 进不了会话树的一个应用（或应用码为空的行）的未归属统计。 */
+export interface ChatUnattributedApp {
+  /** 应用码；应用码本身为空的行记在 '' 下（app_name=未识别应用）。 */
+  app_code: string
+  app_name: string
+  /** 该应用的聊天行总数。 */
+  chat_total: number
+  /** 应用码非空但对方账号/群ID 为空。 */
+  no_peer: number
+  /** 应用码为空。 */
+  no_app: number
+  /** 本机账号为空（这些行仍进树，挂在未命名账号下；仅作参考）。 */
+  no_owner: number
+  /** no_peer 里昵称为「系统消息」或正文为 <sysmsg/<revokemsg 的条数。 */
+  system_msgs: number
+  /** no_peer 里已删除的条数。 */
+  deleted_msgs: number
+  first_time: string
+  last_time: string
+  /** 一条未归属消息的正文预览。 */
+  sample: string
+  /** 按模块码分槽（同一应用可能有 020500 与 030400 两个私聊类模块）。 */
+  by_module: Record<string, {
+    module_code: string
+    kind: 'private' | 'group'
+    no_peer: number
+    no_app: number
+    system_msgs: number
+    deleted_msgs: number
+  }>
+}
+
+/** 一份检材的聊天覆盖：进会话树的条数 vs 挂不到会话的条数。 */
+export interface ChatUnattributed {
+  chat_total: number
+  in_tree: number
+  unattributed: number
+  /** 只列确有未归属行的应用；全部进树时为空数组。 */
+  apps: ChatUnattributedApp[]
 }
 
 /** One local account (B040002) inside a chat App. */
@@ -409,6 +457,8 @@ export interface ChatIndex {
   accounts: Record<string, ChatAccount[]>
   /** App code → its conversations (friend chats and groups), most recent first. */
   conversations: Record<string, ChatConversation[]>
+  /** 挂不到任何会话的聊天行统计；老引擎不返回时为 undefined/null。 */
+  unattributed?: ChatUnattributed | null
 }
 
 export interface ChatConversation {
@@ -416,6 +466,8 @@ export interface ChatConversation {
   /** Local account this conversation belongs to (B040002). */
   owner_account?: string
   module_code: string
+  /** Module label from the chat registry (私聊/群聊/私信); empty for unknown modules. */
+  module_title?: string
   /** Private: peer account. Group: group id. */
   peer_account: string
   peer_nickname: string
@@ -430,6 +482,10 @@ export interface ChatConversation {
   last_time: string
   /** Display title: group name for a group, nickname (or account) for a private peer. */
   label: string
+  /** Non-empty when `label` is not a captured nickname/group name:
+   *  `profile` = taken from the account/group profile table, `account` = honest
+   *  account placeholder because nothing was recorded. */
+  label_fallback?: '' | 'profile' | 'account'
   clue_count: number
   risk_level: string
   risk_types: string[]
@@ -450,7 +506,9 @@ export interface ChatMessage {
   body: string
   /** Media type code: `01` text, `02` image, `03` voice, `04` video, `99` other. */
   media?: string
-  direction: 'sent' | 'received'
+  /** `notice` = system notice (H040002=99: recall/red packet/join/pat…), spoken by
+   *  neither side; `sender` is empty and the UI must not render it as the peer's words. */
+  direction: 'sent' | 'received' | 'notice'
   deleted: boolean
   peer_account: string
   peer_nickname: string
@@ -484,6 +542,8 @@ export interface ChatLocate {
   peer_account?: string
   kind?: 'private' | 'group'
   label?: string
+  /** See ChatConversation.label_fallback. */
+  label_fallback?: '' | 'profile' | 'account'
   /** Local display time of the message. */
   time?: string
   /** Message count of the conversation, 0 when unknown. */
@@ -733,12 +793,57 @@ export interface PriorChain {
 }
 
 /** Situation card: what previous analysis already covered in this scope. */
+/** 媒体识别进度与文件可用性：分母不同，绝不能混为一谈。 */
+export interface PriorWorkMedia {
+  // 工具层 schema 的 additionalProperties:true 会推断成 Record<string, JsonValue>，
+  // 这里补索引签名让结构化字段与透传字段都能对上。
+  [key: string]: any
+  /** [已处理, 落地文件总数]，分母只数媒体文件。 */
+  image: [number, number]
+  video: [number, number]
+  voice: [number, number]
+  /** 分母是检材里的媒体引用（media_refs），回答「多少文件真的随包给了」。 */
+  availability: {
+    referenced: Record<string, number>
+    materialized: Record<string, number>
+    missing: Record<string, number>
+    processed: Record<string, number>
+    has_files: boolean
+  }
+}
+
 export interface PriorWork {
   scope: string[]
   totals: { all: number, A: number, B: number, C: number, D: number, folded: number }
   clusters: PriorCluster[]
   chains: PriorChain[]
   modules: { total: number, covered: number, blank: string[] }
+  /** 可选：桥接统计失败时不挡态势卡，因此不是必填。 */
+  media?: PriorWorkMedia
+  /** 聊天覆盖：会话视图能打开的条数 vs 挂不到会话的条数。宽 schema，统计失败时是 {}。 */
+  chat?: PriorWorkChat
+}
+
+/** 态势卡里的聊天覆盖（bcp_prior_work.chat）。 */
+export interface PriorWorkChat {
+  [key: string]: any
+  chat_rows?: number
+  in_conversations?: number
+  not_in_conversations?: number
+  note?: string
+  apps?: Array<{
+    app: string
+    app_code: string
+    in_conversations: number
+    conversations: number
+    not_in_conversations: number
+    not_in_conversations_detail?: {
+      system_notices: number
+      deleted: number
+      first_time: string
+      last_time: string
+    }
+  }>
 }
 
 /** One page of clues. */
@@ -1791,7 +1896,7 @@ export type BridgeRequest =
   | { id: number, op: 'priorWork', taskId: string }
   | { id: number, op: 'modules', taskId: string }
   | { id: number, op: 'search', request: SearchRequest }
-  | { id: number, op: 'browse', taskId: string, module_code: string, cursor?: string, limit?: number }
+  | { id: number; op: 'browse'; taskId: string; module_code: string; cursor?: string; limit?: number; offset?: number; query?: string; orphan?: string }
   | { id: number, op: 'locate', taskId: string, record_id: string }
   | { id: number, op: 'queryRecords', taskId: string, spec: EvidenceQuerySpec }
   | { id: number, op: 'recordStats', taskId: string, spec: EvidenceStatsSpec }
@@ -1846,6 +1951,7 @@ export type BridgeRequest =
     kinds?: string
   }
   | { id: number, op: 'mediaDescribeState', taskId: string }
+  | { id: number, op: 'mediaCoverage', taskId: string }
   | { id: number, op: 'chatSummary', taskId: string, appCode: string, moduleCode: string,
       peer: string, owner: string, refresh: boolean }
   | {

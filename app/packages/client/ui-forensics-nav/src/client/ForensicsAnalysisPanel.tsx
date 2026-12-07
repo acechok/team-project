@@ -12,7 +12,7 @@
  * second palette next to the rest of the forensics rail.
  */
 
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 // Applies the panel's own slot declarations (`forensics.analysis.conversation`).
 import './slots.ts'
@@ -23,7 +23,10 @@ import { EvidencePanel } from './EvidencePanel.tsx'
 import { caseIdFromRoute, getOpenCaseId, getOpenRoute } from './bridge.ts'
 import { NS } from './locales.ts'
 import { ScopePanel } from './ScopePanel.tsx'
-import { caseConversations, primaryCaseConversation } from './agent.ts'
+import {
+  caseConversations, clearCaseDraft, forgetCaseConversation, pendingCaseDraft,
+  primaryCaseConversation, registerCaseConversation,
+} from './agent.ts'
 import { useAnalysisScope } from './useAnalysisScope.ts'
 
 /** Owner share the analysis panel receives: the translator, sessions and panel state. */
@@ -39,16 +42,47 @@ export type ForensicsAnalysisPanelProps = PropsLocale<typeof NS>
     ) => void) | undefined
     /** Open one cited record in the data browser (evidence column). */
     onOpenRecord?: ((cite: { taskId: string, recordId: string }) => void) | undefined
-    /** Create a brand-new conversation in the current case's workspace.
-     *  The panel passes its own caseHint so the new conversation lands in the
-     *  same case the list above is reading (one scope source, no fork). */
-    onCreateConversation?: ((caseId: string | undefined) => void) | undefined
+    /** Open a blank draft conversation in the case's workspace.
+     *  The blank Session renders the Host's own hero composer, so this panel
+     *  draws no draft UI at all; it is registered in the case list only once
+     *  the Host reports it non-blank (first message sent), which keeps an
+     *  abandoned 「＋ 新建会话」 out of both the list and the disk.
+     *  @returns the blank Session id, or undefined when the Host refused. */
+    onCreateConversation?: ((
+      caseId: string | undefined,
+    ) => Promise<string | undefined>) | undefined
     /** Switch the main view to one of the case's conversations. */
     onSwitchConversation?: ((sessionId: string) => void) | undefined
+    /** Retitle one conversation (Host projection first, local list as fallback). */
+    onRenameConversation?: ((
+      caseId: string, sessionId: string, title: string,
+    ) => void) | undefined
+    /** Delete one conversation (Host archive + local list removal). */
+    onDeleteConversation?: ((caseId: string, sessionId: string) => void) | undefined
   }
 
 /** Neutral divider that reads on both light and dark shells. */
 const HAIRLINE = 'rgba(128, 128, 128, 0.18)'
+
+/** Hairline that survives as a border on a transparent row. */
+const ROW_BORDER_IDLE = 'transparent'
+
+const ACCENT = 'var(--accent, #2563eb)'
+
+/** One row of the case conversation list (primary merged in at the head). */
+interface ConversationRow {
+  sessionId: string
+  title: string
+  createdAt: number
+  primary: boolean
+  running: boolean
+  hostTitle: string
+  /**
+   * 尚未落库的草稿行（宿主 blank 会话）：只在本面板里存在，发不出首条消息
+   * 就随手走开，行会自动消失——不写列表、不留记录。
+   */
+  draft?: boolean
+}
 
 /** Shared box for the left column's information / error / empty states. */
 const NOTICE_CARD: React.CSSProperties = {
@@ -78,8 +112,169 @@ const RETRY_BUTTON: React.CSSProperties = {
   borderRadius: 6,
   fontSize: 11.5,
   border: '1px solid rgba(220, 38, 38, .4)',
-  background: '#fff',
+  background: 'transparent',
   color: '#991b1b',
+  cursor: 'pointer',
+}
+
+/** 「＋ 新建会话」：淡色底主按钮，左栏里唯一的强调色块（实心蓝太重）。 */
+const NEW_BUTTON: React.CSSProperties = {
+  width: '100%',
+  padding: '7px 10px',
+  marginBottom: 8,
+  borderRadius: 8,
+  border: '1px solid rgba(37, 99, 235, .26)',
+  background: 'rgba(37, 99, 235, .07)',
+  color: ACCENT,
+  fontSize: 12,
+  fontWeight: 600,
+  letterSpacing: 0.2,
+  cursor: 'pointer',
+  boxSizing: 'border-box',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 6,
+}
+
+const NEW_BUTTON_OFF: React.CSSProperties = {
+  ...NEW_BUTTON,
+  opacity: 0.45,
+  cursor: 'not-allowed',
+}
+
+/** 会话行：整行是切换按钮，右侧「⋯」浮在行尾，悬停/选中才出现。 */
+const ROW_WRAP: React.CSSProperties = {
+  position: 'relative',
+  display: 'flex',
+  alignItems: 'stretch',
+}
+
+function rowStyle(active: boolean, hovered: boolean): React.CSSProperties {
+  return {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+    padding: '7px 8px',
+    // 右侧留出「⋯」的位置：常驻留白，按钮出现时文字不会跳。
+    paddingRight: 26,
+    borderRadius: 8,
+    fontSize: 12,
+    textAlign: 'left',
+    cursor: 'pointer',
+    border: `1px solid ${active ? 'rgba(37, 99, 235, .28)' : ROW_BORDER_IDLE}`,
+    background: active
+      ? 'rgba(37, 99, 235, .09)'
+      : hovered ? 'rgba(128, 128, 128, .07)' : 'transparent',
+    color: 'inherit',
+    transition: 'background .12s ease, border-color .12s ease',
+  }
+}
+
+/** 行尾「⋯」：默认完全隐藏（opacity 0 且不接收指针），悬停/选中才淡入。 */
+function moreStyle(visible: boolean, open: boolean): React.CSSProperties {
+  return {
+    position: 'absolute',
+    right: 3,
+    top: '50%',
+    transform: 'translateY(-50%)',
+    width: 22,
+    height: 22,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 0,
+    border: 'none',
+    borderRadius: 6,
+    background: open ? 'rgba(128, 128, 128, .16)' : 'transparent',
+    color: 'inherit',
+    lineHeight: 1,
+    cursor: 'pointer',
+    opacity: visible ? 0.7 : 0,
+    pointerEvents: visible ? 'auto' : 'none',
+    transition: 'opacity .12s ease, background .12s ease',
+  }
+}
+
+/** 行内菜单（重命名/删除）：覆盖在下面几行之上，不推动布局。 */
+function menuStyle(flipUp: boolean): React.CSSProperties {
+  return {
+    position: 'absolute',
+    right: 2,
+    ...(flipUp ? { bottom: 'calc(100% - 2px)' } : { top: 'calc(100% - 2px)' }),
+    zIndex: 40,
+    minWidth: 124,
+    padding: 4,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    borderRadius: 8,
+    border: `1px solid ${HAIRLINE}`,
+    background: 'var(--bg-primary, #fff)',
+    boxShadow: '0 10px 26px rgba(0, 0, 0, .16)',
+  }
+}
+
+function menuItemStyle(hovered: boolean, danger: boolean): React.CSSProperties {
+  return {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    width: '100%',
+    padding: '6px 8px',
+    border: 'none',
+    borderRadius: 6,
+    background: hovered ? (danger ? 'rgba(220, 38, 38, .10)' : 'rgba(128, 128, 128, .12)') : 'transparent',
+    color: danger ? '#dc2626' : 'inherit',
+    font: 'inherit',
+    fontSize: 12,
+    textAlign: 'left',
+    cursor: 'pointer',
+  }
+}
+
+const RENAME_INPUT: React.CSSProperties = {
+  width: '100%',
+  padding: '6px 8px',
+  borderRadius: 8,
+  border: `1px solid ${'rgba(37, 99, 235, .45)'}`,
+  background: 'transparent',
+  color: 'inherit',
+  font: 'inherit',
+  fontSize: 12,
+  boxSizing: 'border-box',
+}
+
+const CONFIRM_BOX: React.CSSProperties = {
+  padding: '7px 9px',
+  borderRadius: 8,
+  border: '1px solid rgba(220, 38, 38, .3)',
+  background: 'rgba(220, 38, 38, .05)',
+  fontSize: 11.5,
+}
+
+const DANGER_BUTTON: React.CSSProperties = {
+  flex: 1,
+  padding: '4px 0',
+  border: 'none',
+  borderRadius: 6,
+  background: '#dc2626',
+  color: '#fff',
+  fontSize: 11.5,
+  fontWeight: 600,
+  cursor: 'pointer',
+}
+
+const CANCEL_BUTTON: React.CSSProperties = {
+  flex: 1,
+  padding: '4px 0',
+  borderRadius: 6,
+  border: `1px solid ${HAIRLINE}`,
+  background: 'transparent',
+  color: 'inherit',
+  fontSize: 11.5,
   cursor: 'pointer',
 }
 
@@ -113,6 +308,7 @@ const CENTER: React.CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   minHeight: 0,
+  position: 'relative',
 }
 
 const SECTION_TITLE: React.CSSProperties = {
@@ -122,21 +318,48 @@ const SECTION_TITLE: React.CSSProperties = {
   letterSpacing: 0.2,
 }
 
+/** 「⋯」三点图标（比字符更锐利，缩放不糊）。 */
+function MoreIcon(): ReactNode {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <circle cx="3.2" cy="8" r="1.35" />
+      <circle cx="8" cy="8" r="1.35" />
+      <circle cx="12.8" cy="8" r="1.35" />
+    </svg>
+  )
+}
+
+/** 重命名图标。 */
+function PencilIcon(): ReactNode {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+      <path d="M2.4 13.6h3l7.4-7.4-3-3-7.4 7.4v3z" strokeLinejoin="round" />
+      <path d="M9.8 3.2l3 3" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+/** 删除图标。 */
+function TrashIcon(): ReactNode {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+      <path d="M2.8 4.6h10.4M6.2 4.6V2.9h3.6v1.7M4.4 4.6l.6 8.2h6l.6-8.2" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 /**
  * @param props - composed slot props.
  * @returns the three-column analysis workbench.
  */
 export function ForensicsAnalysisPanel({
   useSessions, renderSlot, onStartChat, onOpenRecord, onCreateConversation, onSwitchConversation,
+  onRenameConversation, onDeleteConversation,
 }: ForensicsAnalysisPanelProps): ReactNode {
   // 左栏与中列必须对着同一条会话：主视图当前选中的那条（与 ui-session 的
   // mainView 持有一致）。没有会话时左栏隐藏，中列由会话自己的空态接管。
   const sessionId = useSessions(
     state => state.ids.find(id => (state.byId[id]?.retainedBy.mainView ?? 0) > 0),
-  )
-  // 会话忙时禁用「交给会话研判」，避免排队第二条自主研判指令。
-  const chatBusy = useSessions(
-    state => sessionId !== undefined && (state.byId[sessionId]?.running ?? false),
   )
   // 本案对话列表：随会话目录变化重算（ids/byId 订阅触发重渲染），running
   // 徽章从 byId 快照读取；被归档/删除的条目自动消失（byId 查不到即过滤）。
@@ -187,6 +410,227 @@ export function ForensicsAnalysisPanel({
     })
   }
 
+  /* ── 会话列表：行内重命名 / 删除 ──────────────────────────────────────
+     localStorage 不是响应式存储，本地列表被写入后必须自己 tick 一次，
+     否则面板要等下一次会话目录变化才刷新。 */
+  const [listVersion, setListVersion] = useState(0)
+  const [hoveredRow, setHoveredRow] = useState<string | undefined>(undefined)
+  const [editingId, setEditingId] = useState<string | undefined>(undefined)
+  const [draftTitle, setDraftTitle] = useState('')
+  const [confirmingId, setConfirmingId] = useState<string | undefined>(undefined)
+  // 行尾「⋯」菜单：同一时刻只开一个；menuHover 只驱动菜单项的背景色。
+  const [menuFor, setMenuFor] = useState<string | undefined>(undefined)
+  const [menuHover, setMenuHover] = useState<string | undefined>(undefined)
+
+  /* ── 新会话草稿：界面交给宿主，插件只管「列出来 / 认领 / 收起」─────────
+     点「新建会话」只开一条空白会话，中列就是宿主自己的空白页（hero +
+     原生输入框），插件不再自绘任何草稿框——原来那层会让中列同时出现两个
+     输入框。列表里给它一条「新对话」行（harness 同款）：没发首条消息就走开
+     /切案件/切换对话，行自动消失，列表与磁盘都不留空壳；发出首条消息后
+     宿主把 blank 翻成正文，下面的 effect 再把它登记成正式会话。 */
+  const [draftSession, setDraftSession] = useState<string | undefined>(undefined)
+  const [createError, setCreateError] = useState<string | undefined>(undefined)
+  const [creating, setCreating] = useState(false)
+
+  /**
+   * 当前案件的草稿会话。刷新认回的指针只在「主视图仍停在它上面」时才算数：
+   * 页面重开时通常恢复的是主对话，那条空会话已经没人用了，不该再列一行。
+   */
+  const rememberedDraft = pendingCaseDraft(caseHint)
+  const draftId = draftSession !== undefined
+    ? draftSession
+    : (rememberedDraft !== undefined && rememberedDraft === sessionId ? rememberedDraft : undefined)
+
+  // 切案件时清掉本地认领状态与菜单：草稿会话属于上一个案件，指针也要带走，
+  // 否则下次回到旧案件会凭空多出一条「新对话」。
+  const lastCaseRef = useRef(caseHint)
+  useEffect(() => {
+    if (lastCaseRef.current !== caseHint) {
+      clearCaseDraft(lastCaseRef.current)
+      lastCaseRef.current = caseHint
+    }
+    setDraftSession(undefined)
+    setCreateError(undefined)
+    setMenuFor(undefined)
+    setEditingId(undefined)
+    setConfirmingId(undefined)
+  }, [caseHint])
+
+  // 认回的指针若指向一条已经不是主视图的空会话，就地丢掉（行随之消失）。
+  // 主视图还没恢复（sessionId undefined）时先不动，等它落定再判。
+  useEffect(() => {
+    if (draftSession !== undefined) return
+    if (rememberedDraft === undefined) return
+    if (sessionId === undefined || sessionId === rememberedDraft) return
+    clearCaseDraft(caseHint)
+    setListVersion(version => version + 1)
+  }, [draftSession, rememberedDraft, sessionId, caseHint])
+
+  // 菜单点空白处 / Esc 关闭：捕获阶段监听，避免被行内按钮的 stopPropagation 拦住。
+  useEffect(() => {
+    if (menuFor === undefined) return undefined
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as Element | null
+      if (target !== null && target.closest('[data-fa-conv-menu]') !== null) return
+      setMenuFor(undefined)
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMenuFor(undefined)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuFor])
+
+  // 主对话（`case:{id}` 映射复用的那条）合并进列表头部：此前它不在列表里，
+  // 「新建对话」占据主视图后没有任何入口能切回，历史分析看起来像被清空。
+  // 置顶去重——新建条目排在它后面。
+  const primaryId = primaryCaseConversation(caseHint)
+  const rows = useMemo(() => {
+    // 草稿行（宿主 blank 会话）：只在列表里露一条「新对话」，发不出首条消息
+    // 就离开时随 draftId 一起消失。仍然 blank 才显示——宿主一翻位就交给下面
+    // 的登记 effect 转正，避免出现「草稿」与「正式」两条同 id 的行。
+    const draftVisible = draftId !== undefined
+      && draftId !== primaryId
+      && sessionsById[draftId as SessionId]?.blank === true
+    const draftRow = draftVisible
+      ? [{ sessionId: draftId, title: '新对话', createdAt: 0, primary: false, draft: true }]
+      : []
+    return [
+      ...(primaryId !== undefined
+        ? [{ sessionId: primaryId, title: '主对话', createdAt: 0, primary: true }]
+        : []),
+      ...draftRow,
+      ...caseConversations(caseHint)
+        .filter(item => item.sessionId !== primaryId)
+        .filter(item => !draftVisible || item.sessionId !== draftId)
+        .map(item => ({ ...item, primary: false })),
+    ]
+      .filter(item => sessionsById[item.sessionId as SessionId] !== undefined)
+      .map(item => ({
+        ...item,
+        running: sessionsById[item.sessionId as SessionId]?.running ?? false,
+        hostTitle: sessionsById[item.sessionId as SessionId]?.title ?? '',
+      }))
+  },
+  // listVersion 只为在本地列表写入后强制重算（它是 localStorage 的 tick）。
+  [caseHint, primaryId, draftId, sessionsById, listVersion]) as ConversationRow[]
+
+  /** 真实会话条数（草稿行不计入计数徽标）。 */
+  const savedCount = rows.filter(item => item.draft !== true).length
+
+  /** 行标题：宿主投影优先，其次本地登记名，最后占位文案。 */
+  const titleOf = (item: ConversationRow): string => {
+    if (item.primary) return '主对话'
+    if (item.hostTitle.length > 0) return item.hostTitle
+    return item.title.length > 0 ? item.title : '未命名对话'
+  }
+
+  const startRename = (id: string, current: string): void => {
+    setConfirmingId(undefined)
+    setMenuFor(undefined)
+    setEditingId(id)
+    setDraftTitle(current)
+  }
+
+  const commitRename = (): void => {
+    const id = editingId
+    if (id === undefined) return
+    const title = draftTitle.trim()
+    setEditingId(undefined)
+    setDraftTitle('')
+    if (title.length === 0 || caseHint === undefined) return
+    onRenameConversation?.(caseHint, id, title)
+    setListVersion(version => version + 1)
+  }
+
+  const deleteRow = (id: string): void => {
+    setConfirmingId(undefined)
+    setHoveredRow(undefined)
+    setMenuFor(undefined)
+    const target = rows.find(item => item.sessionId === id)
+    // 主对话不是可删对象：它是案件的默认研判入口，归档后入口会没有会话可用。
+    // 菜单已拦一层，这里再兜一层（右键/键盘路径也可能走到）。
+    if (target?.primary === true) return
+    // 先本地摘除再通知宿主：宿主归档是异步 RPC，等它回来才刷列表就会出现
+    // 「删了还在，切换/刷新后才消失」的观感。本地列表是唯一的行来源，
+    // 摘掉 + tick 一次，行立刻消失；归档失败也不该把死行留在面板上。
+    if (caseHint !== undefined) forgetCaseConversation(caseHint, id)
+    setListVersion(version => version + 1)
+    if (caseHint !== undefined) onDeleteConversation?.(caseHint, id)
+    // 删的是当前主视图那条：先切到主对话，没有就切到剩下的第一条，
+    // 否则主视图会停在一个已归档的会话上（输入框还能用，但正文取不到）。
+    if (id === sessionId) {
+      const next = rows.find(item => item.sessionId !== id)
+      if (next !== undefined) onSwitchConversation?.(next.sessionId)
+    }
+  }
+
+  /**
+   * 认领空白草稿：宿主一旦把这条会话从 blank 翻成有正文（= 用户真的发出了
+   * 首条消息），就把它登记进本案列表并清掉草稿指针。切回面板/刷新后
+   * `pendingCaseDraft` 还在，所以「新建 → 发消息 → 换面板 → 再回来」这条
+   * 路径也能补登记。
+   */
+  useEffect(() => {
+    if (draftId === undefined) return
+    const summary = sessionsById[draftId as SessionId]
+    // 目录还没流到这条会话：等下一帧（sessionsById 变了会重跑）。
+    if (summary === undefined) return
+    if (summary.blank === true) return
+    registerCaseConversation(caseHint, draftId, summary.title ?? '')
+    clearCaseDraft(caseHint)
+    setDraftSession(current => (current === draftId ? undefined : current))
+    setListVersion(version => version + 1)
+  }, [draftId, sessionsById, caseHint])
+
+  /**
+   * 离开草稿会话：已经发出首条消息的（非 blank）立刻补登记，仍空白的只放开
+   * 指针。宿主会复用那条空白会话，所以「新建→看看别的→再新建」不会堆空壳。
+   */
+  const leaveDraft = (): void => {
+    const id = draftSession ?? pendingCaseDraft(caseHint)
+    if (id === undefined) {
+      setDraftSession(undefined)
+      return
+    }
+    const summary = sessionsById[id as SessionId]
+    if (summary !== undefined && summary.blank === false) {
+      registerCaseConversation(caseHint, id, summary.title ?? '')
+      setListVersion(version => version + 1)
+    }
+    clearCaseDraft(caseHint)
+    setDraftSession(undefined)
+  }
+
+  /** 新建：只开宿主的空白会话（中列自动是它的 hero），不进列表、不产空壳。 */  const createConversation = async (): Promise<void> => {
+    if (caseHint === undefined || creating) return
+    if (onCreateConversation === undefined) {
+      setCreateError('当前界面不支持新建对话。')
+      return
+    }
+    setCreating(true)
+    setCreateError(undefined)
+    setMenuFor(undefined)
+    setEditingId(undefined)
+    setConfirmingId(undefined)
+    try {
+      const sessionId = await onCreateConversation(caseHint)
+      if (sessionId === undefined) {
+        setCreateError('新建对话失败，请稍后重试或刷新页面。')
+        return
+      }
+      setDraftSession(sessionId)
+    } catch (error) {
+      setCreateError(`新建对话失败：${String(error).slice(0, 120)}`)
+    } finally {
+      setCreating(false)
+    }
+  }
+
   return (
     <div style={ROOT} data-fa-panel="">
       <aside
@@ -199,87 +643,134 @@ export function ForensicsAnalysisPanel({
         <div data-fa-conversations="">
           <div style={{ ...SECTION_TITLE, marginBottom: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span>本案对话</span>
-            <button
-              type="button"
-              onClick={() => { onCreateConversation?.(caseHint) }}
-              disabled={caseHint === undefined}
-              title={caseHint === undefined ? '先打开一个案件，再新建对话' : '在本案工作区新建一条对话'}
-              style={{
-                border: '1px dashed rgba(37, 99, 235, .45)',
-                background: 'transparent',
-                color: '#1d4ed8',
-                borderRadius: 6,
-                fontSize: 11,
-                padding: '2px 8px',
-                cursor: caseHint === undefined ? 'not-allowed' : 'pointer',
-                opacity: caseHint === undefined ? 0.5 : 1,
-              }}
-            >
-              ＋ 新建
-            </button>
+            {savedCount > 0 && (
+              <span style={{ fontSize: 10.5, opacity: 0.45 }}>{savedCount} 条</span>
+            )}
           </div>
-          {(() => {
-            // 主对话（`case:{id}` 映射复用的那条）合并进列表头部：此前它不在
-            // 列表里，「新建对话」占据主视图后没有任何入口能切回，历史分析
-            // 看起来像被清空。置顶去重——新建条目排在它后面。
-            const primaryId = primaryCaseConversation(caseHint)
-            const rows = [
-              ...(primaryId !== undefined ? [{ sessionId: primaryId, title: '主对话', createdAt: 0, primary: true }] : []),
-              ...caseConversations(caseHint, undefined)
-                .filter(item => item.sessionId !== primaryId)
-                .map(item => ({ ...item, primary: false })),
-            ]
-              .filter(item => sessionsById[item.sessionId as SessionId] !== undefined)
-              .map(item => ({ ...item, running: sessionsById[item.sessionId as SessionId]?.running ?? false }))
-            if (rows.length === 0) {
-              return (
-                <div style={{ ...NOTICE_CARD, border: `1px solid ${HAIRLINE}`, opacity: 0.75 }}>
-                  还没有研判对话。点上方按钮开始默认研判（主对话），或点「＋ 新建」另开一条。
-                </div>
-              )
-            }
-            return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 10 }}>
-                {rows.map(item => {
-                  const active = item.sessionId === sessionId
-                  // 宿主投影的持久标题（随首条消息生成，重命名后也是它）优先——
-                  // 它才是对话用途/内容概览；item.title 只是「对话 M/D HH:mm」
-                  // 的时间戳，降级为主行标题 + 副行时间。主对话固定显示
-                  // 「主对话」标题，宿主投影标题退为副行，便于与新建条目区分。
-                  const hostTitle = sessionsById[item.sessionId as SessionId]?.title ?? ''
-                  const hostLive = hostTitle.length > 0
-                  const mainTitle = item.primary
-                    ? '主对话'
-                    : (hostLive
-                      ? hostTitle
-                      : (item.title.length > 0 ? item.title : '未命名对话'))
-                  const subTitle = item.primary
-                    ? (hostLive ? hostTitle : '')
-                    : (hostLive ? item.title : '')
+          {/* 新建：点击只开一个空白草稿位，不落库——首条消息发出后才创建会话。 */}
+          <button
+            type="button"
+            onClick={() => { void createConversation() }}
+            disabled={caseHint === undefined || creating}
+            title={caseHint === undefined
+              ? '先打开一个案件，再新建会话'
+              : '新建一条对话（中列空白页里写下首条消息后才会出现在列表）'}
+            style={caseHint === undefined || creating ? NEW_BUTTON_OFF : NEW_BUTTON}
+            data-fa-conv-new=""
+          >
+            <span style={{ fontSize: 13, lineHeight: 1 }}>＋</span>
+            {creating ? '正在打开…' : '新建会话'}
+          </button>
+          {createError !== undefined ? (
+            <div style={{ ...ERROR_CARD, marginBottom: 8 }} role="alert" data-fa-conv-error="">
+              {createError}
+            </div>
+          ) : null}
+          {rows.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 10 }}>
+              {rows.map((item, index) => {
+                const active = item.sessionId === sessionId
+                const mainTitle = titleOf(item)
+                // 草稿行只显示「未开始」提示，不给重命名/删除（它本来就是用完即弃的）。
+                const subTitle = item.draft === true
+                  ? '未开始 · 发出首条消息后保留'
+                  : item.primary
+                    ? (item.hostTitle.length > 0 ? item.hostTitle : '')
+                    : (item.hostTitle.length > 0 ? item.title : '')
+                if (confirmingId === item.sessionId) {
                   return (
-                    <button
+                    <div key={item.sessionId} style={CONFIRM_BOX} data-fa-conv-confirm="">
+                      <div style={{ opacity: 0.75, lineHeight: 1.5 }}>
+                        删除「{mainTitle}」？{item.running
+                          ? '该对话正在运行，删除会立即停止当前研判。'
+                          : '对话内容与右侧研判轨迹将一并归档。'}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                        <button
+                          type="button"
+                          style={DANGER_BUTTON}
+                          onClick={() => { deleteRow(item.sessionId) }}
+                        >
+                          删除
+                        </button>
+                        <button
+                          type="button"
+                          style={CANCEL_BUTTON}
+                          onClick={() => { setConfirmingId(undefined) }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )
+                }
+                if (editingId === item.sessionId) {
+                  return (
+                    <input
                       key={item.sessionId}
-                      type="button"
-                      onClick={() => { onSwitchConversation?.(item.sessionId) }}
-                      style={{
-                        display: 'flex', alignItems: 'center', gap: 6,
-                        padding: '6px 8px', borderRadius: 8, fontSize: 12,
-                        textAlign: 'left', cursor: 'pointer', width: '100%',
-                        border: active
-                          ? '1px solid rgba(37, 99, 235, .45)'
-                          : `1px solid ${HAIRLINE}`,
-                        background: active ? 'rgba(37, 99, 235, .07)' : 'transparent',
-                        color: 'inherit',
+                      autoFocus
+                      value={draftTitle}
+                      placeholder="对话名称"
+                      onChange={event => { setDraftTitle(event.target.value) }}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') { event.preventDefault(); commitRename() }
+                        else if (event.key === 'Escape') { event.preventDefault(); setEditingId(undefined) }
                       }}
+                      onBlur={() => { commitRename() }}
+                      style={RENAME_INPUT}
+                      data-fa-conv-rename=""
+                    />
+                  )
+                }
+                const hovered = hoveredRow === item.sessionId
+                const menuOpen = menuFor === item.sessionId
+                // 半隐藏式：默认不显示，悬停或当前选中时才淡入（菜单开着也保持可见）。
+                // 草稿行没有操作——它只是一条「还没开始」的占位，用完即弃。
+                const showActions = item.draft !== true && (hovered || active || menuOpen)
+                return (
+                  <div
+                    key={item.sessionId}
+                    style={ROW_WRAP}
+                    onMouseEnter={() => { setHoveredRow(item.sessionId) }}
+                    onFocus={() => { setHoveredRow(item.sessionId) }}
+                    onMouseLeave={() => {
+                      setHoveredRow(current => (current === item.sessionId ? undefined : current))
+                      setMenuHover(undefined)
+                    }}
+                    onContextMenu={event => {
+                      // 右键直接开行菜单（与「⋯」同一份动作），省一次精确点击。
+                      event.preventDefault()
+                      if (item.draft !== true) setMenuFor(item.sessionId)
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuFor(undefined)
+                        // 点草稿行只是回到它自己，别把指针清掉（那会让行消失）。
+                        if (item.draft !== true) {
+                          // 切走时先补认领（已经发过消息的要留住这一行），再放开
+                          // 草稿指针——空白会话本身不动，宿主下次新建会复用它。
+                          leaveDraft()
+                        }
+                        onSwitchConversation?.(item.sessionId)
+                      }}
+                      style={rowStyle(active, hovered)}
+                      data-fa-conv-draft-row={item.draft === true ? '' : undefined}
                     >
                       <span
                         style={{
-                          width: 7, height: 7, borderRadius: '50%', flexShrink: 0,
-                          background: item.running ? '#16a34a' : 'rgba(128, 128, 128, .35)',
+                          width: 6, height: 6, borderRadius: '50%', flexShrink: 0,
+                          background: item.draft === true
+                            ? ACCENT
+                            : item.running ? '#16a34a' : 'rgba(128, 128, 128, .45)',
                         }}
                       />
                       <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{
+                          overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                          fontWeight: active ? 600 : 400,
+                        }}>
                           {mainTitle}
                         </span>
                         {/* 副行只在有不同文本时渲染：同一字符串显示两遍没有信息量。 */}
@@ -293,11 +784,75 @@ export function ForensicsAnalysisPanel({
                         )}
                       </span>
                     </button>
-                  )
-                })}
-              </div>
-            )
-          })()}
+                    <button
+                      type="button"
+                      data-fa-conv-menu=""
+                      title="对话操作"
+                      aria-label="对话操作"
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen}
+                      onClick={event => {
+                        event.stopPropagation()
+                        setEditingId(undefined)
+                        setConfirmingId(undefined)
+                        setMenuFor(menuOpen ? undefined : item.sessionId)
+                      }}
+                      style={moreStyle(showActions, menuOpen)}
+                    >
+                      <MoreIcon />
+                    </button>
+                    {menuOpen ? (
+                      <div data-fa-conv-menu="" role="menu" style={menuStyle(index >= rows.length - 1)}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onMouseEnter={() => { setMenuHover('rename') }}
+                          onMouseLeave={() => { setMenuHover(undefined) }}
+                          onClick={() => {
+                            // 主对话的行标题固定是「主对话」占位，重命名时要编辑它
+                            // 真正的宿主标题，否则用户会把占位符当名字提交。
+                            startRename(item.sessionId, item.primary ? item.hostTitle : titleOf(item))
+                          }}
+                          style={menuItemStyle(menuHover === 'rename', false)}
+                        >
+                          <PencilIcon />
+                          重命名
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          aria-disabled={item.primary}
+                          title={item.primary ? '主对话是案件默认会话，不可删除' : undefined}
+                          onMouseEnter={() => { if (!item.primary) setMenuHover('delete') }}
+                          onMouseLeave={() => { setMenuHover(undefined) }}
+                          onClick={() => {
+                            // 主对话是案件默认入口（case:{id} 映射），删掉它会让
+                            // 默认研判入口无会话可用——只允许重命名，不允许删除。
+                            if (item.primary) return
+                            setMenuFor(undefined)
+                            setEditingId(undefined)
+                            setConfirmingId(item.sessionId)
+                          }}
+                          style={{
+                            ...menuItemStyle(menuHover === 'delete' && !item.primary, !item.primary),
+                            ...(item.primary ? { opacity: 0.45, cursor: 'not-allowed' } : {}),
+                          }}
+                          data-fa-conv-delete={item.primary ? 'blocked' : ''}
+                        >
+                          <TrashIcon />
+                          {item.primary ? '主对话不可删除' : '删除'}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              })}
+            </div>
+          ) : draftId !== undefined ? null : (
+            <div style={{ ...NOTICE_CARD, border: `1px solid ${HAIRLINE}`, opacity: 0.75 }}>
+              还没有研判对话。点上方「＋ 新建会话」后，在中间空白页写下第一条研判需求——发出消息才会生成对话记录。
+            </div>
+          )}
         </div>
         <div style={SECTION_TITLE}>分析范围</div>
         {scope === undefined ? (
@@ -384,7 +939,7 @@ export function ForensicsAnalysisPanel({
                 style={{
                   flex: 1, padding: '4px 0', borderRadius: 6, fontSize: 11.5,
                   border: '1px solid rgba(217, 119, 6, .4)',
-                  background: '#fff', color: '#92400e', cursor: 'pointer',
+                  background: 'transparent', color: '#92400e', cursor: 'pointer',
                 }}
               >
                 仅保存范围
@@ -419,18 +974,14 @@ export function ForensicsAnalysisPanel({
             </div>
           </div>
         ) : null}
-        <ScopePanel
-          scope={scope}
-          busy={busy}
-          onToggle={toggleScope}
-          chatBusy={chatBusy}
-          onStartChat={(taskIds, labels) => {
-            if (sessionId !== undefined) onStartChat?.(taskIds, labels)
-          }}
-        />
+        <ScopePanel scope={scope} busy={busy} onToggle={toggleScope} />
       </aside>
 
       <main data-fa-col="center" style={CENTER}>
+        {/* 中列就是宿主原生会话：空白会话自己渲染 hero（「探索未至之境」）
+            和原生输入框，首条消息也由它发出去。插件不再盖草稿面板——那层会
+            让中列同时出现两个输入框，也拿不到宿主的模型选择/附件/停止。
+            会话常驻挂载，切换对话只是换 sessionId，不重拉布局。 */}
         {renderSlot('forensics.analysis.conversation', {})}
       </main>
 

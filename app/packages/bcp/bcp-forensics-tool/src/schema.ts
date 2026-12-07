@@ -14,6 +14,7 @@ export const ERROR_CODES = [
   'task_not_found',
   'case_not_found',
   'record_not_found',
+  'media_unavailable',
   'clue_not_found',
   'job_not_found',
   'forbidden',
@@ -84,6 +85,9 @@ const CLUE_SCHEMA = {
     // 线索要素（价值重构）：三底线（who/what/violation）+ 四加分（when/where/
     // with_whom/how）+ narrative 串句 + suspicion 嫌疑分级。全部可选——存量线索
     // 与引擎批跑产出没有它们，读取时不占位。
+    // 写入侧（bcp_save_clue）另有约束：who 只写一个主体（括号内身份注记保留），
+    // with_whom 在有第二方时必填——它是关系图谱边的唯一来源（bcp_bridge
+    // _build_graph 只从 who/with_whom 取主体），空着则图上两人不相连。
     who: { type: 'string' },
     what: { type: 'string' },
     violation: { type: 'string' },
@@ -457,6 +461,64 @@ export const PRIOR_WORK_OUTPUT_SCHEMA = {
           total: { type: 'number', required: true },
           covered: { type: 'number', required: true },
           blank: { type: 'array', required: true, items: { type: 'string' } },
+        },
+      },
+      // 媒体两套口径：image/video/voice 的分母是落地文件，availability 的
+      // 分母是检材引用。additionalProperties:true 兼容统计失败时的空对象。
+      media: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          image: { type: 'array', items: { type: 'number' } },
+          video: { type: 'array', items: { type: 'number' } },
+          voice: { type: 'array', items: { type: 'number' } },
+          availability: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              referenced: { type: 'object', additionalProperties: true },
+              materialized: { type: 'object', additionalProperties: true },
+              missing: { type: 'object', additionalProperties: true },
+              processed: { type: 'object', additionalProperties: true },
+              has_files: { type: 'boolean' },
+            },
+          },
+        },
+      },
+      // 聊天覆盖：in_conversations 是会话视图能打开的条数，not_in_conversations 是
+      // 采集端没记对方账号/群ID、挂不到任何会话的条数。宽 schema：统计失败时是 {}。
+      chat: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          chat_rows: { type: 'number' },
+          in_conversations: { type: 'number' },
+          not_in_conversations: { type: 'number' },
+          note: { type: 'string' },
+          apps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: true,
+              properties: {
+                app: { type: 'string' },
+                app_code: { type: 'string' },
+                in_conversations: { type: 'number' },
+                conversations: { type: 'number' },
+                not_in_conversations: { type: 'number' },
+                not_in_conversations_detail: {
+                  type: 'object',
+                  additionalProperties: true,
+                  properties: {
+                    system_notices: { type: 'number' },
+                    deleted: { type: 'number' },
+                    first_time: { type: 'string' },
+                    last_time: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
         },
       },
     },

@@ -6,6 +6,11 @@
  * toggle re-binds the conversation's scope in place (`POST /bcp/api/scope`);
  * the session continues and the Agent reads the new scope on its next turn.
  * The summary line counts only the selected packages.
+ *
+ * 2026-12-04：这里原有「交给 AI 会话研判」按钮 + 说明块，已按用户要求删除。
+ * 研判入口统一为中间会话面板的自由对话——分析师自己写需求，不再由按钮
+ * 触发一轮预设的自主研判。范围变更后的「重新研判」入口保留在
+ * ForensicsAnalysisPanel 的确认条里。
  */
 
 import { type ReactNode } from 'react'
@@ -83,32 +88,6 @@ const SUMMARY: React.CSSProperties = {
   marginTop: 4,
 }
 
-const BUTTON: React.CSSProperties = {
-  width: '100%',
-  padding: '7px 10px',
-  borderRadius: 6,
-  font: 'inherit',
-  fontSize: 12.5,
-  fontWeight: 500,
-  cursor: 'pointer',
-  border: '1px solid rgba(14, 116, 144, 0.55)',
-  background: 'rgb(14, 116, 144)',
-  color: '#fff',
-  boxSizing: 'border-box',
-}
-
-const BUTTON_DISABLED: React.CSSProperties = {
-  ...BUTTON,
-  opacity: 0.5,
-  cursor: 'default',
-}
-
-const NOTE: React.CSSProperties = {
-  fontSize: 11,
-  opacity: 0.5,
-  lineHeight: 1.6,
-}
-
 /** Short, readable package label: keep the distinguishing suffix, drop the .zip. */
 function shortName(name: string): string {
   const bare = name.endsWith('.zip') ? name.slice(0, -4) : name
@@ -117,33 +96,21 @@ function shortName(name: string): string {
 
 /**
  * @param props - the scope lifted to the panel (shared with the evidence
- *                column), a busy flag, the toggle, and the run entries.
- * @returns the package cards, the selection summary, and the run entries.
+ *                column) and the in-place toggle.
+ * @returns the package cards and the selection summary.
  */
 export function ScopePanel({
-  scope, busy, onToggle, chatBusy, onStartChat,
+  scope, busy, onToggle,
 }: {
   scope: SessionScope | undefined
   busy: boolean
   onToggle: (taskId: string) => void
-  onStartChat?: ((taskIds: readonly string[], labels: readonly string[]) => void) | undefined
-  chatBusy?: boolean | undefined
 }): ReactNode {
   if (scope === undefined) return null
 
   const picked = scope.tasks.filter(task => scope.task_ids.includes(task.task_id))
   const rows = picked.reduce((sum, task) => sum + (Number(task.record_count) || 0), 0)
   const on = (task: ScopeTask): boolean => scope.task_ids.includes(task.task_id)
-  const labels = picked.map(task => task.archive_name)
-  // 未勾选时两个入口什么都不做（startChat 以空数组直接返回），按钮可点却
-  // 毫无反应最容易被当成卡死，所以直接禁用并说明原因。
-  // P2-03：禁用条件还须覆盖「绑定含已删检材」——绑定引用的 id 只要有不在
-  // 候选列表里的（tasks 按案件口径重列后不再包含已删/被换案的包），研判
-  // 入口就会收到死 id、跑了必失败；此时即便有勾选也不可点。服务端把存活
-  // 的勾选 id 都列进 tasks（含 viewer 看不到候选集的），所以「缺 id」就等于
-  // 绑定里有死 id，不会误伤正常绑定。
-  const staleBound = scope.task_ids.some(id => !scope.tasks.some(task => task.task_id === id))
-  const noPick = picked.length === 0 || staleBound
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }} data-fa-scope>
@@ -173,24 +140,6 @@ export function ScopePanel({
         </button>
       ))}
       <div style={SUMMARY}>已选 {picked.length} 份 · {rows.toLocaleString()} 条记录</div>
-
-      <button
-        type="button"
-        style={chatBusy === true || noPick ? BUTTON_DISABLED : BUTTON}
-        disabled={chatBusy === true || noPick}
-        onClick={() => { onStartChat?.(scope.task_ids, labels) }}
-      >
-        {chatBusy === true ? '会话研判中…（可继续对话，完成后可追问）' : '交给 AI 会话研判'}
-      </button>
-      <div style={NOTE}>
-        {noPick
-          ? (staleBound
-            ? '当前绑定包含已不存在的检材，请在上方重新勾选后再研判。'
-            : (scope.tasks.length === 0
-              ? '当前账号暂无可勾选的检材：请先在案件信息页添加检材，或让管理员把案件分配给当前账号。'
-              : '先勾选至少一份检材：研判入口按勾选范围读数据。'))
-          : '点击后 AI 按勾选范围做完整深度研判：全方向检索挖线索、落线索库、建事件链并导出报告；进行中可继续对话追问，再点一次 = 追加一轮增量扫描。'}
-      </div>
     </div>
   )
 }

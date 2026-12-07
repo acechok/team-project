@@ -43,7 +43,7 @@ import type {
   PivotSpec, PivotResult, AnomalyDetectSpec, AnomalyDetectResult, TimeSeriesSpec, TimeSeriesResult,
   ReadDocumentRequest, ReadDocumentResult, TimelineSpec, TimelineResult,
   RunCodeResult,
-  MediaDescribeResult, MediaDescribeJob, MediaDescribeState, MediaLookResult, MediaTranscribeState, ChatSummary, ModuleSummary, PrepareRequest, PrepareResult, PriorWork, RecordDetail, RecordPage, RecordRef, ReportFile, SavedClue,
+  MediaDescribeResult, MediaDescribeJob, MediaDescribeState, MediaLookResult, MediaTranscribeState, ChatSummary, ModuleSummary, PrepareRequest, PrepareResult, PriorWork, PriorWorkMedia, RecordDetail, RecordPage, RecordRef, ReportFile, SavedClue,
   SearchRequest, SearchResult, ScopeTask, SessionScope, TaskSummary,
 } from './types.ts'
 
@@ -1695,6 +1695,7 @@ export class BcpDataService extends Service {
     limit?: number,
     offset?: number,
     query?: string,
+    orphan?: string,
   ): Promise<RecordPage> {
     const engine = await this.ensureEngine()
     return await engine.request({
@@ -1705,6 +1706,7 @@ export class BcpDataService extends Service {
       ...(limit === undefined ? {} : { limit }),
       ...(offset === undefined ? {} : { offset }),
       ...(query === undefined ? {} : { query }),
+      ...(orphan === undefined ? {} : { orphan }),
     }) as RecordPage
   }
 
@@ -2221,6 +2223,19 @@ export class BcpDataService extends Service {
     const engine = await this.ensureEngine()
     const out = await engine.request({ op: 'mediaMaterialize', taskId, rel }) as { found?: boolean }
     return out?.found === true
+  }
+
+  /**
+   * Read-only media availability snapshot for the data browser.
+   *
+   * Identification progress counts MATERIALIZED files; availability counts
+   * REFERENCED media. Keeping both is what lets the UI say "not shipped with
+   * the package" instead of "no such media" — conflating them is how the
+   * assistant previously concluded there was no birth certificate.
+   */
+  async mediaCoverage(taskId: string): Promise<PriorWorkMedia> {
+    const engine = await this.ensureEngine()
+    return await engine.request({ op: 'mediaCoverage', taskId }) as PriorWorkMedia
   }
 
   /**
@@ -2767,6 +2782,13 @@ export class BcpDataService extends Service {
    *   so an analysis started right after an admin edit (or on a cold child)
    *   uses the profile the caller selected. A child already running keeps its
    *   environment: profiles take over on the next respawn.
+   *
+   *   With no hint the store's **default** profile still wins over engineEnv:
+   *   the admin model page is the source of truth for the analysis endpoint,
+   *   and the patch only supplies a factory fallback when no profile exists.
+   *   (Before this fallback existed the page silently had no effect on the
+   *   Python engine — it kept calling whatever key the patch was rendered
+   *   with, so an expired key looked like "配置页已经配好了却还是 401".)
    */
   private ensureEngine(hints?: { modelProfileId?: string }): Promise<EngineClient> {
     // A client whose managed child has exited can never answer again: reusing
@@ -2782,7 +2804,11 @@ export class BcpDataService extends Service {
     if (this.starting !== undefined) return this.starting
     const launch = resolveLaunch(
       this.config,
-      hints?.modelProfileId === undefined ? undefined : this.modelProfiles.resolve(hints.modelProfileId),
+      hints?.modelProfileId === undefined
+        // No explicit pick → the default profile, so the admin page (not the
+        // rendered patch) decides which endpoint the engine calls.
+        ? this.modelProfiles.resolve(undefined)
+        : this.modelProfiles.resolve(hints.modelProfileId),
       // The vision endpoint rides every spawn: the describe queue lives on the
       // same bridge, so a cold child must already know the current vision model.
       this.modelProfiles.visionProfile())

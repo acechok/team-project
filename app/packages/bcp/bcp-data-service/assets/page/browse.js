@@ -96,6 +96,16 @@
     /** 快照属于哪个检材 / 何时拉的，避免切会话时重复请求。 */
     asrTaskId: '',
     asrAt: 0,
+    /** 媒体可用性快照（引用/落地/缺失/已识别），检材级，30 秒内复用。 */
+    mediaCov: null,
+    mediaCovTaskId: '',
+    mediaCovAt: 0,
+    /**
+     * 记录表的「只看未归属会话的消息」筛选：值是应用码（'*' = 不限应用），
+     * 空串 = 未启用。由应用头部的「另有 N 条未归属」标签点进来时设置；
+     * 任何一次普通的模块切换都会清掉它。
+     */
+    orphan: '',
     /**
      * 正在做画面识别的那几条（路径 → true）。
      *
@@ -445,9 +455,10 @@
     return pool.slice().sort((a, b) => Number(b.record_count) - Number(a.record_count))[0].module_code
   }
 
-  async function selectModule(taskId, moduleCode, page) {
+  async function selectModule(taskId, moduleCode, page, orphan) {
     state.taskId = taskId
     state.moduleCode = moduleCode
+    state.orphan = typeof orphan === 'string' ? orphan : ''
     // 选中的检材自动展开：替代旧的「当前检材强制展开」——那样用户永远收不回
     // 这棵树。现在只在「点了它」时展开，之后折叠箭头说了算。
     state.folded[taskId] = false
@@ -485,6 +496,7 @@
         offset: state.offset,
         limit: PAGE_SIZE,
         ...(state.query.length > 0 ? { q: state.query } : {}),
+        ...(state.orphan.length > 0 ? { orphan: state.orphan } : {}),
       })
     } catch (error) {
       state.loading = false
@@ -693,6 +705,15 @@
   function bindShell() {
     const app = qs('.db-app')
     app.addEventListener('click', onClick)
+    app.addEventListener('keydown', (event) => {
+      // 标了 role=button 的非按钮元素（如「另有 N 条未归属」标签）要能用键盘触发，
+      // 否则 Tab 能聚焦却按不动。
+      if (event.key !== 'Enter' && event.key !== ' ') return
+      if (!(event.target instanceof Element)) return
+      if (!event.target.closest('[data-act="gap"], [data-act="orphan-off"]')) return
+      event.preventDefault()
+      onClick(event)
+    })
     // 页码条每次取数都会重建，回车键走事件委托，避免绑定丢失。
     app.addEventListener('keydown', (event) => {
       const target = event.target
@@ -880,8 +901,25 @@
       if (act === 'module') {
         return void selectModule(action.getAttribute('data-task'), action.getAttribute('data-module'), 0)
       }
+      if (act === 'gap') {
+        // 点「另有 N 条未归属」：这些行不在任何会话里，唯一能看到原文的地方是
+        // 它们所在的原始模块记录表（私聊 020500 / 群聊 020600）。带上 orphan 筛选
+        // 落地——不加过滤就是把人丢进几万行的原始记录表里自己找那两千多条。
+        return void selectModule(action.getAttribute('data-task'), action.getAttribute('data-module'), 0,
+          action.getAttribute('data-app') || '')
+      }
+      if (act === 'orphan-off') {
+        return void selectModule(action.getAttribute('data-task'), action.getAttribute('data-module'), 0)
+      }
+      if (act === 'cappfold') {
+        // 点应用行的箭头（caret）：只切换这一支的展开/收起，不改选中项。
+        // 与 capp（点整行 = 展开并选中）分开，箭头可独立折叠已展开的应用。
+        const key = 'app:' + (action.getAttribute('data-app') || '')
+        state.open[key] = !state.open[key]
+        return void renderTree()
+      }
       if (act === 'capp') {
-        // 点应用 = 展开并选中它（树只留一条路径，所以这里不做收起）。
+        // 点应用行其余部分 = 展开并选中它（树只留一条路径，所以这里不做收起）。
         return void selectApp(action.getAttribute('data-task'), action.getAttribute('data-app') || '')
       }
       if (act === 'cacc') {
@@ -1022,6 +1060,9 @@
     // 点气泡看这条消息的原始字段（层级、删除状态、附件路径都在里面）。
     const bubble = target.closest('.db-bubble[data-record]')
     if (bubble) return void openRecord(bubble.getAttribute('data-record'))
+    // 系统提示行（撤回/红包/入群…）同样是证据：点开看原始字段。
+    const sysline = target.closest('.db-sysline[data-record]')
+    if (sysline) return void openRecord(sysline.getAttribute('data-record'))
   }
 
   function goBack() {
@@ -1190,7 +1231,7 @@
    */
   function chatIndexOf(taskId) {
     if (!state.chatIndex[taskId]) {
-      state.chatIndex[taskId] = { apps: [], accounts: {}, convs: {}, loading: false, loaded: false }
+      state.chatIndex[taskId] = { apps: [], accounts: {}, convs: {}, unattributed: null, loading: false, loaded: false }
     }
     return state.chatIndex[taskId]
   }
@@ -1206,6 +1247,8 @@
       index.apps = payload.platforms || []
       index.accounts = payload.accounts || {}
       index.convs = payload.conversations || {}
+      // 进不了会话树的聊天行（对方账号/应用码为空）。老宿主不返回这一节 → null，界面不显示。
+      index.unattributed = payload.unattributed || null
       index.loaded = true
     } catch {
       index.apps = []
@@ -1218,6 +1261,68 @@
   function appOf(code) {
     const index = chatIndexOf(state.taskId)
     return index.apps.find((item) => item.app_code === code) || null
+  }
+
+  /**
+   * 某应用「挂不到任何会话」的聊天行统计，没有则为 null。
+   *
+   * 这些行采集端没记对方账号/群ID，结构上无法归位：会话树里看不到，但它们是
+   * 真实存在的消息（实测多为已删除恢复的消息与系统提示）。界面的原则是
+   * **如实报数、不猜归属**——「N 条消息」旁边并列写出「另有 N 条未归属」。
+   */
+  function unattributedOf(code) {
+    const index = chatIndexOf(state.taskId)
+    const list = (index.unattributed && index.unattributed.apps) || []
+    return list.find((item) => item.app_code === code) || null
+  }
+
+  /** 应用头部的未归属标签：有未归属行才出现，悬停给出构成，点击跳到原始模块记录表。 */
+  function unattributedTagHtml(app) {
+    const item = unattributedOf(app.app_code)
+    const missing = Number(app.unattributed_messages) || (item ? item.no_peer + item.no_app : 0)
+    if (!missing) return ''
+    const bits = []
+    // by_module 按模块码分槽；未归属最多的模块就是落地页（同一应用可能有 020500 与 030400）
+    let module = ''
+    let best = -1
+    if (item) {
+      if (item.system_msgs) bits.push('系统提示 ' + fmtNum(item.system_msgs))
+      if (item.deleted_msgs) bits.push('已删除 ' + fmtNum(item.deleted_msgs))
+      if (item.first_time) bits.push(item.first_time.slice(0, 10) + ' ~ ' + item.last_time.slice(0, 10))
+      const byModule = Object.values(item.by_module || {})
+      const parts = []
+      byModule.forEach((slot) => {
+        const n = (Number(slot.no_peer) || 0) + (Number(slot.no_app) || 0)
+        if (n > best) { best = n; module = String(slot.module_code || '') }
+        if (n > 0) parts.push(chatKindLabel(slot.kind, slot.module_code) + ' ' + fmtNum(n))
+      })
+      if (byModule.length > 1 && parts.length) bits.push(parts.join(' / '))
+    }
+    if (!module) module = '020500'
+    const title = '另有 ' + fmtNum(missing) + ' 条消息挂不到任何会话'
+      + (bits.length ? '（' + bits.join(' · ') + '）' : '')
+      + '。采集端未记录对方账号/群ID，无法归到具体会话，也未计入上方「条消息」。'
+      + '点击打开它们所在的原始模块记录表。'
+    return '<span class="db-tag gap" role="button" tabindex="0" data-act="gap"'
+      + ' data-task="' + esc(state.taskId) + '" data-module="' + module + '"'
+      + ' data-app="' + esc(app.app_code || '*') + '" title="' + esc(title) + '">另有 '
+      + fmtNum(missing) + ' 条未归属 ›</span>'
+  }
+
+  /** 记录表头部的筛选标签：筛选生效时出现，点一下取消。 */
+  function orphanPillHtml() {
+    const app = state.orphan === '*' ? null : appOf(state.orphan)
+    return '<span class="db-tag gap on" role="button" tabindex="0" data-act="orphan-off"'
+      + ' data-task="' + esc(state.taskId) + '" data-module="' + esc(state.moduleCode) + '"'
+      + ' title="只显示对方账号/群ID 为空、挂不到任何会话的聊天行。点击取消筛选，回到全部记录。">'
+      + '只看未归属会话的消息' + (app ? ' · ' + esc(app.app_name) : '')
+      + '<i class="x" aria-hidden="true">×</i></span>'
+  }
+
+  /** 会话头部/会话行的模块名：群聊 / 私聊 / 私信（030400）。 */
+  const MODULE_TITLE = { '020500': '私聊', '020600': '群聊', '030400': '私信' }
+  function chatKindLabel(kind, moduleCode) {
+    return MODULE_TITLE[String(moduleCode || '')] || (kind === 'group' ? '群聊' : '私聊')
   }
 
   function accountOf(code, owner) {
@@ -1247,8 +1352,10 @@
       const accounts = index.accounts[code] || []
       const head = '<button class="db-app-row' + (state.chatApp === code && state.chatOwner.length === 0 ? ' active' : '') + '"'
         + ' type="button" data-act="capp" data-task="' + esc(task.task_id) + '" data-app="' + esc(code) + '"'
-        + ' title="' + esc(app.app_name + ' · ' + (app.total_messages || 0) + ' 条消息') + '">'
-        + '<span class="db-caret' + (open ? '' : ' shut') + '">' + ICON.caret + '</span>'
+        + ' title="' + esc(app.app_name + ' · ' + fmtNum(app.total_messages || 0) + ' 条消息'
+          + (app.unattributed_messages ? '，另有 ' + fmtNum(app.unattributed_messages) + ' 条未归属任何会话' : '')) + '">'
+        + '<span class="db-caret' + (open ? '' : ' shut') + '" data-act="cappfold" data-app="'
+        + esc(code) + '" title="展开/收起">' + ICON.caret + '</span>'
         + '<span class="db-appgl" data-tone="' + esc(APP_TONE[app.app_name] || 'other') + '">'
         + esc(appGlyph(app.app_name)) + '</span>'
         + '<span class="db-app-name">' + esc(app.app_name) + '</span>'
@@ -1301,7 +1408,10 @@
     const limitKey = key
     const limit = Number(state.convLimit[limitKey]) || 40
     const shown = list.slice(0, limit)
-    const rows = shown.map((conv) => convRow(task, app, account, conv)).join('')
+    // 同一分类下有多个模块（如抖音同时有 020500 私聊与 030400 私信）时，每行标出模块名，
+    // 否则两个同名会话并排出现，调查员分不清哪条是哪张表来的。
+    const multiModule = new Set(list.map((conv) => conv.module_code || '')).size > 1
+    const rows = shown.map((conv) => convRow(task, app, account, conv, multiModule)).join('')
     const more = list.length > shown.length
       ? '<button class="db-more" type="button" data-act="cmore" data-key="' + esc(limitKey) + '">'
         + ICON.caret + '展开其余 ' + fmtNum(list.length - shown.length) + ' 个会话</button>'
@@ -1309,17 +1419,27 @@
     return head + rows + more
   }
 
-  /** 一条会话行：群聊带「群」标，有线索的带风险点。 */
-  function convRow(task, app, account, conv) {
+  /** 一条会话行：群聊带「群」标，有线索的带风险点。
+   *  `label_fallback` 非空表示标题不是采集到的昵称/群名（profile=资料表补的，
+   *  account=只能如实写账号）：画得弱一些，免得被当成真名。 */
+  function convRow(task, app, account, conv, multiModule) {
+    const sameModule = !state.moduleCode || state.moduleCode === (conv.module_code || '')
     const active = state.chatApp === app.app_code && state.chatOwner === (account.owner_account || '')
-      && state.chatPeer === conv.peer_account && state.chatKind === conv.type
+      && state.chatPeer === conv.peer_account && state.chatKind === conv.type && sameModule
     const risk = Number(conv.clue_count) || 0
-    return '<button class="db-convrow' + (active ? ' active' : '') + '" type="button"'
+    const fb = conv.label_fallback ? ' fb-' + conv.label_fallback : ''
+    const fbTitle = conv.label_fallback === 'account'
+      ? '采集端未记录' + (conv.type === 'group' ? '群名' : '对方昵称') + '，以账号如实代替'
+      : (conv.label_fallback === 'profile' ? '名称来自账号/群资料表' : '')
+    const modTag = multiModule && conv.module_title
+      ? '<span class="db-modtag">' + esc(conv.module_title) + '</span>' : ''
+    return '<button class="db-convrow' + (active ? ' active' : '') + fb + '" type="button"'
       + ' data-act="cchat" data-task="' + esc(task.task_id) + '" data-app="' + esc(app.app_code) + '"'
       + ' data-owner="' + esc(account.owner_account || '') + '" data-kind="' + esc(conv.type) + '"'
       + ' data-module="' + esc(conv.module_code) + '" data-peer="' + esc(conv.peer_account) + '"'
-      + ' title="' + esc((conv.label || conv.peer_account) + ' · ' + fmtNum(conv.msg_count) + ' 条消息') + '">'
-      + '<span class="db-conv-name">' + esc(conv.label || conv.peer_account) + '</span>'
+      + ' title="' + esc((conv.label || conv.peer_account) + ' · ' + fmtNum(conv.msg_count) + ' 条消息'
+        + (fbTitle ? '（' + fbTitle + '）' : '')) + '">'
+      + '<span class="db-conv-name">' + esc(conv.label || conv.peer_account) + '</span>' + modTag
       + (risk > 0 ? '<span class="db-risk" data-lv="' + esc(conv.risk_level || 'low') + '">' + risk + '</span>' : '')
       + '<span class="db-nums">' + fmtNum(conv.msg_count) + '</span>'
       + '</button>'
@@ -1723,7 +1843,9 @@
     state.view = 'records'
     const conv = (chatIndexOf(taskId).convs[appCode] || [])
       .find((item) => item.peer_account === peer && item.type === kind
-        && (item.owner_account || '') === (owner || ''))
+        && (item.owner_account || '') === (owner || '')
+        // 同一应用可能既有 020500 又有 030400，对方相同时是两个会话，按模块区分
+        && (!moduleCode || (item.module_code || '') === moduleCode))
     state.chatLabel = conv ? (conv.label || conv.peer_account) : peer
     state.chatMsgs = []
     state.chatTotal = conv ? Number(conv.msg_count) || 0 : 0
@@ -1741,6 +1863,8 @@
     await loadChatPage(Math.max(1, Number(startPage) || 1), jumpId || '')
     // 语音转写条跟着会话一起出现：同一检材内切换会话不会重复请求。
     refreshAsr().catch(() => {})
+    // 媒体可用性摘要（检材级统计，30 秒内复用上次结果）。
+    refreshMediaCoverage().catch(() => {})
     // 视频分析条同理（检材级统计，30 秒内复用上次结果）。
     refreshDesc().catch(() => {})
   }
@@ -1860,7 +1984,7 @@
       + '<span class="db-chat-av" data-tone="' + esc(tone) + '">' + esc(firstChar(title)) + '</span>'
       + '<div class="db-chat-id">'
       + '<h2 class="db-chat-name">' + esc(title)
-      + '<span class="db-chat-type">' + (state.chatKind === 'group' ? '群聊' : '私聊') + '</span></h2>'
+      + '<span class="db-chat-type">' + esc(chatKindLabel(state.chatKind, state.moduleCode)) + '</span></h2>'
       + '<div class="db-chat-sub">'
       + (app ? '<b>' + esc(app.app_name) + '</b>' : '')
       + (account ? ' · ' + esc(account.owner_name || account.owner_account)
@@ -1871,6 +1995,7 @@
         : ' · 对方账号 <span class="mono">' + esc(state.chatPeer) + '</span>')
       + '</div>'
       + '<div class="db-chat-chips">' + bits.map((text) => '<span>' + esc(text) + '</span>').join('') + '</div>'
+      + '<div class="db-chat-chips" id="dbMediaSlot">' + mediaCoverageHtml() + '</div>'
       + '<div class="db-asr-slot" id="dbAsrSlot">' + asrBarHtml() + '</div>'
       + '<div class="db-vid-slot" id="dbVidSlot">' + vidBarHtml() + '</div>'
       + '</div>'
@@ -2029,6 +2154,54 @@
         text: error instanceof Error ? error.message : String(error) }
     }
     renderSumUi()
+  }
+
+  /* ── 媒体可用性 ───────────────────────────────────────────────────────── */
+
+  /**
+   * 媒体可用性摘要。分母是检材里的媒体引用，不是落地文件——这个区别正是
+   * 「AI 说没有出生证明」的根因：3227 条引用、0 个文件，旧口径显示成
+   * 「0 条媒体」。这里把两组口径并排写出来，缺文件时明确说「未随检材提供」。
+   */
+  function mediaCoverageHtml() {
+    const a = state.mediaCov && state.mediaCov.availability
+    if (!a) return ''
+    const ref = Number(a.referenced && a.referenced.total) || 0
+    if (ref === 0) return ''
+    const mat = Number(a.materialized && a.materialized.total) || 0
+    const miss = Number(a.missing && a.missing.total) || 0
+    const label = mat === 0
+      ? '媒体 ' + fmtNum(ref) + ' 引用 · 资源未随检材提供（0 落地 / ' + fmtNum(miss) + ' 缺失）'
+      : '媒体 ' + fmtNum(ref) + ' 引用 · ' + fmtNum(mat) + ' 落地 · ' + fmtNum(miss) + ' 缺失'
+    return '<span title="分母为检材媒体引用；落地=包内文件在；缺失=有引用但无文件">'
+      + esc(label) + '</span>'
+  }
+
+  /** 只更新摘要条，不重建聊天窗口（避免翻页时闪一下）。 */
+  function paintMediaCoverage() {
+    const slot = qs('#dbMediaSlot')
+    if (slot) slot.innerHTML = mediaCoverageHtml()
+  }
+
+  /** 拉一次检材级媒体可用性；30 秒内复用，失败静默降级（老宿主没这个端点）。 */
+  async function refreshMediaCoverage() {
+    if (!state.taskId) {
+      state.mediaCov = null
+      paintMediaCoverage()
+      return
+    }
+    const shouldFetch = state.mediaCovTaskId !== state.taskId
+      || Date.now() - (state.mediaCovAt || 0) > 30000
+    if (shouldFetch) {
+      try {
+        state.mediaCov = await api('mediaCoverage', { task: state.taskId })
+      } catch {
+        state.mediaCov = null
+      }
+      state.mediaCovTaskId = state.taskId
+      state.mediaCovAt = Date.now()
+    }
+    paintMediaCoverage()
   }
 
   /* ── 语音转写 ─────────────────────────────────────────────────────────── */
@@ -2401,7 +2574,9 @@
         : ''
       if (day) lastDay = day
       // 连续同一个人说话时不再重复昵称，跟真实聊天窗口一样只在切换时标一次。
-      const sender = message.direction === 'sent' ? '我' : (message.sender || message.sender_account || '未知')
+      // 系统提示（direction=notice）居中独占一行，并打断「同一人连发」的省略。
+      const sender = message.direction === 'notice' ? '\u0000notice'
+        : (message.direction === 'sent' ? '我' : (message.sender || message.sender_account || '未知'))
       const showName = sender !== lastSender
       lastSender = sender
       return sep + bubbleHtml(message, showName)
@@ -2601,6 +2776,17 @@
     const name = sent ? '我' : (message.sender || message.sender_account || '未知')
     const body = String(message.body || '')
 
+    // 后端按 H040002=99 判定的系统提示（撤回/红包/拍了拍/入群/火花…）：不属于任何
+    // 一方的发言，居中画成提示行。此前靠正文正则只认得出几种句式，其余被画成
+    // 对方说的话——「你撤回了一条消息」出现在左侧，读起来像对方撤回。
+    if (message.direction === 'notice') {
+      const text = (body && body !== '{}' ? body : '系统提示').slice(0, 90)
+      return '<div class="db-sysline notice' + (message.deleted ? ' gone' : '') + '"'
+        + ' data-record="' + esc(message.id || '') + '"'
+        + ' title="' + esc('系统提示（非双方发言），点击查看原始字段：' + body.slice(0, 300)) + '">' + esc(text)
+        + (body.length > 90 ? '…' : '') + '</div>'
+    }
+
     const sys = sysLine(body)
     if (sys.length > 0) {
       return '<div class="db-sysline' + (message.deleted ? ' gone' : '') + '" title="' + esc(body.slice(0, 300)) + '">'
@@ -2624,7 +2810,7 @@
       : isMedia
         ? '<span class="db-media" data-kind="' + esc(kind) + '">'
           + '<b>' + esc(kind) + '</b>'
-          + (file.length > 0 ? '<i>' + esc(file.slice(0, 48)) + '</i>' : '<i>多媒体文件未随包导出</i>')
+          + (file.length > 0 ? '<i>' + esc(file.slice(0, 48)) + '</i>' : '<i>资源未随检材提供</i>')
           + '</span>'
         : '<span class="db-text">' + esc(body) + '</span>'
     const head = showName
@@ -2700,6 +2886,7 @@
       + '<span class="db-tag">' + fmtNum(accounts.length) + ' 个账号</span>'
       + '<span class="db-tag">' + fmtNum(app.conversation_count || 0) + ' 个会话</span>'
       + '<span class="db-tag">' + fmtNum(app.total_messages) + ' 条消息</span>'
+      + unattributedTagHtml(app)
       + '</div>'
       + '<div class="db-sub">这部设备上登录过的账号，点一行看它名下的好友与群</div>'
       + '</div>'
@@ -2814,10 +3001,13 @@
     const pills = [
       '<span class="db-tag mono" title="' + esc(task.archive_name || task.task_id) + '">'
         + esc(compact(task.archive_name || task.task_id)) + '</span>',
+      // 筛选生效时总量标签冠以「全部」：表里只有子集，得说清这个数是模块全量。
       conversationCount > 0
-        ? '<span class="db-tag">' + fmtNum(conversationCount) + ' 会话 · ' + fmtNum(module.record_count) + ' 条消息</span>'
+        ? '<span class="db-tag">' + (state.orphan ? '全部 ' : '') + fmtNum(conversationCount) + ' 会话 · ' + fmtNum(module.record_count) + ' 条消息</span>'
         : '<span class="db-tag">' + fmtNum(module.record_count) + ' 条记录</span>',
     ]
+    // 「只看未归属」筛选生效时插在数量标签旁：提醒现在表里的行数不等于模块总数。
+    if (state.orphan) pills.splice(1, 0, orphanPillHtml())
 
     host.innerHTML =
       '<div class="db-head">'

@@ -14,6 +14,11 @@ if not defined BCP_PORT set "BCP_PORT=3082"
 if not defined BCP_HOST set "BCP_HOST=127.0.0.1"
 if defined LLM_API_KEY set "DEEPSEEK_API_KEY=%LLM_API_KEY%"
 set "DSH_HOME=%ROOT%dsh-home"
+rem Default dsh sandbox to danger-full-access: uploaded pdf/docx attachments
+rem live under DSH_HOME (outside the case workspace), so workspace-write makes
+rem the AI hit a per-call approval popup on every read. danger-full-access drops
+rem the popup (approval policy flips to 'never'). Overridable in config.cmd.
+if not defined DSH_PERMISSION_MODE set "DSH_PERMISSION_MODE=danger-full-access"
 set "PATH=%ROOT%runtime\node;%ROOT%runtime\python;%PATH%"
 set "NO_PROXY=127.0.0.1,localhost,::1"
 if not exist "%ROOT%data\logs" mkdir "%ROOT%data\logs"

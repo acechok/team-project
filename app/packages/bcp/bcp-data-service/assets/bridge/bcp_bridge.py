@@ -742,6 +742,13 @@ def _ingest_files(task_id: str, file_paths: list, archive_name: str,
             _ms = int((time.monotonic() - _t_restore) * 1000)
             timing["store.tail"] = int(timing.get("store.tail", 0)) + _ms
             timing["store"] = int(timing.get("store", 0)) + _ms
+        # 应用归一化落库（分析增强：把本任务所有应用码归一化后写入 app_norm 表，
+        # 供涉案应用分布 / 分类统计 / 归一化质量审计）。失败仅告警，绝不影响
+        # 导入主流程与后续关闭连接。第一期不改前端展示（chat_app_name 不变）。
+        try:
+            store.normalize_all_apps()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("normalize_all_apps failed for task %s: %s", task_id, exc)
         try:
             store.close()
         except Exception:
@@ -1784,17 +1791,22 @@ def _media_describe_state(task_id: str) -> dict:
     return out
 
 
+# 已知媒体扩展名白名单：路径正则 (a) 与报错候选 (c) 共用同一张表。
+# 必须与 engine.media_store._EXT_KIND 同口径——快手/抖音包的图片是 .pic /
+# .pic_thum，漏掉它们时按 record_id 回看提取不到路径，「有引用无文件」会被
+# 误报成 record_not_found（实测 ff67a818 的 3227 条引用全部踩中）。
+_MEDIA_EXTS = ("jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "pic", "pic_thum",
+               "video_thum", "mp4", "avi", "mov", "3gp", "mkv", "webm", "m4v",
+               "mp3", "amr", "wav", "aac", "m4a", "silk", "slk", "aud", "ogg", "opus")
+# 长扩展名排前（pic_thum 先于 pic、jpeg 先于 jpg），再由分隔符断言兜住截断。
+_MEDIA_EXT_ALT = "|".join(sorted(_MEDIA_EXTS, key=len, reverse=True))
 # 媒体路径样式的子串（聊天正文里的引用片段）：Windows 与相对路径两种分隔符
-# 都认，路径段到常见图片/视频/语音扩展名为止，其后允许接 ?query（CDN 去重
-# 参数）或引号/空白收尾。只在「record_id 映射查不到」时当兜底用。
+# 都认；路径段到已知媒体扩展名为止，其后必须是结尾或分隔符（?query / 引号 /
+# 空白 / 括号 / 逗号句号），避免把 x.jpg_b3f0 这类带后缀的名字截成半截。
 _MEDIA_PATH_RE = re.compile(
-    r"[A-Za-z]:\\[^\s'\"<>|]+\.(?:jpg|jpeg|png|gif|bmp|webp|mp4|avi|mov|mp3|amr|wav|aac|m4a)"
-    r"|[^\s'\"<>|]+\.(?:jpg|jpeg|png|gif|bmp|webp|mp4|avi|mov|mp3|amr|wav|aac|m4a)(?=\?|$)",
+    rf"[A-Za-z]:\\[^\s'\"<>|]+\.(?:{_MEDIA_EXT_ALT})(?=$|[\s'\"<>|?()（）,，。;；])"
+    rf"|[^\s'\"<>|]+\.(?:{_MEDIA_EXT_ALT})(?=$|[\s'\"<>|?()（）,，。;；])",
     re.IGNORECASE)
-
-# 已知媒体扩展名白名单：(c) 报错候选在 hint 不带扩展名时用它过滤。
-_MEDIA_EXTS = ("jpg", "jpeg", "png", "gif", "bmp", "webp", "mp4", "avi", "mov",
-               "mp3", "amr", "wav", "aac", "m4a", "heic", "heif", "pic", "pic_thum")
 
 
 def _media_fuzzy_pick(task_id: str, path: str, root: Path) -> tuple:
@@ -1861,27 +1873,43 @@ def _media_candidates_for_error(conn, ext_hint: str, token: str, root: Path) -> 
     return [c[1] for c in scored[:5]]
 
 
+def _media_kind_of(ext: str = "", engine: str = "", code: str = "") -> str:
+    """统一媒体类型判定：扩展名 → 生成引擎 → 采集端类型码。
+
+    不能只看 ``engine``：视频抽帧失败只剩音轨时它会退成
+    ``sense-voice-int8``，按 engine 判就会把 mp4 当语音。扩展名由落盘
+    文件决定，最可靠；类型码（media_refs.kind: 02/03/04）只是兜底。
+    """
+    from engine import media_store
+
+    by_ext = media_store.kind_by_ext(str(ext or ""))
+    if by_ext != "file":
+        return by_ext
+    eng = str(engine or "")
+    if eng.startswith("vision"):
+        return "video" if "+" in eng else "image"
+    return media_store.KIND_BY_CODE.get(str(code or "").strip(), "image")
+
+
 def _op_media_look(task_id, record_id: str, path: str) -> dict:
     """分析会话的「按需回看」：给定记录/路径，返回那条媒体的文字内容。
 
-    两段语义（改进 5 的成本模型）：
-    · **缓存命中**——``media_texts`` 里已有可用描述（status ok 且非空），
-      直接返回，零模型调用。分析链看到的绝大多数回看都该走这条。
-    · **现场识别**——还没描述过才调一次视觉模型（懒加载视频顺带按需解压）。
+    两段语义（成本模型）：
+    · **缓存命中**——``media_texts`` 里已有结论（ok/empty/unsupported），
+      直接返回，零模型调用；``error`` 不算结论，换 key 后可重试。
+    · **现场识别**——未识别过才调一次识别（图片/视频走视觉，语音走 ASR）。
       频控在调用方（工具层每会话限次），这里不做计数。
 
-    ``record_id``（本库合成 id）与 ``path``（包内相对路径）至少给一个；
-    两个都给时 path 优先（模型最常见的是从消息正文里看到路径）。
+    三态必须分开报，不能让模型把「取不到」读成「内容不存在」：
+    · ``media_unavailable`` —— ``media_refs`` 有引用但包内没落地文件
+      （采集包常只导数据库不导附件）；正确说法是「资源未随检材提供」。
+    · ``record_not_found`` —— 引用表和落盘都没有，确实是路径/记录错了。
+    · 正常返回 —— 文件在，带 ``kind``（image/voice/video）与来源标记。
 
-    查找三层兜底（内网实录：模型给的引用十有八九不是落盘原样）：
-    (a) path 精确匹配 ``media_files.local`` 失败 → basename「包含」匹配落盘
-        文件（uuid 后缀、目录前缀都能容错），多命中取 mtime 最新并列出候选；
-    (b) record_id 经 ``gab_record_map`` 查不到（聊天文本记录、媒体路径只在
-        正文里）→ 从该记录 col_values 的值里正则提取媒体路径样式子串，再走
-        (a) 的链路；
-    (c) 都失败 → 报错 message 附落盘目录里同扩展名/相似名的前 5 个候选，
-        指示模型从 bcp_query 原文复制准确路径再试。
-    两段式缓存/现场识别与 vision 环境判定不受影响。
+    ``record_id`` 与 ``path`` 至少给一个；两个都给时 path 优先。按 record_id
+    定位只从**该记录正文**提取媒体路径，不再走 ``gab_record_map`` ——它的
+    gab_id 是会话 id，一个会话的媒体会被 ``LIMIT 1`` 取错成另一条消息的图，
+    错误证据比缺失证据危险得多。
     """
     from engine import media_asr, media_deep, media_store
 
@@ -1892,22 +1920,42 @@ def _op_media_look(task_id, record_id: str, path: str) -> dict:
     conn = sqlite3.connect(str(db_path), timeout=30)
     try:
         media_asr.ensure_schema(conn)
-        rel_key = local = ext = ""
+        rel_key = local = ext = code = ""
         candidates: list = []
-        if path:
+        hint = str(path or "").strip()
+
+        # record_id 只用来从**该条记录正文**取媒体路径；不再查 gab_record_map
+        # （它的 gab_id 是会话 id，LIMIT 1 会取到同会话另一条消息的图片）。
+        if not hint and record_id:
+            prow = conn.execute(
+                "SELECT col_values FROM records WHERE id = ?", (str(record_id),)).fetchone()
+            if prow is not None:
+                try:
+                    values = json.loads(prow[0] or "{}")
+                except Exception:  # noqa: BLE001
+                    values = {}
+                code = str(values.get("J050021") or "").strip()
+                for value in (values or {}).values():
+                    m = _MEDIA_PATH_RE.search(str(value or ""))
+                    if m:
+                        hint = m.group(0)
+                        break
+
+        if hint:
+            # 精确匹配落盘路径
             row = conn.execute(
                 "SELECT rel_key, ext, local FROM media_files WHERE local = ? LIMIT 1",
-                (path,)).fetchone()
+                (hint,)).fetchone()
             if row is not None:
                 rel_key, ext, local = str(row[0]), str(row[1] or ""), str(row[2] or "")
             else:
-                # (a) 精确匹配失败：basename 模糊匹配落盘文件。
+                # basename「包含」匹配（uuid 后缀、目录前缀容错）
                 try:
                     root = media_store.media_root(tid)
                 except Exception:  # noqa: BLE001
                     root = None
                 if root is not None:
-                    local, candidates = _media_fuzzy_pick(tid, path, root)
+                    local, candidates = _media_fuzzy_pick(tid, hint, root)
                     if local:
                         frow = conn.execute(
                             "SELECT rel_key, ext FROM media_files WHERE local = ? LIMIT 1",
@@ -1915,89 +1963,104 @@ def _op_media_look(task_id, record_id: str, path: str) -> dict:
                         if frow is not None:
                             rel_key, ext = str(frow[0]), str(frow[1] or "")
                         else:
-                            # 落盘有文件但不在索引里：给它一个合成 rel_key，
-                            # 现场识别链路（analyze_one）按 local 落盘路径读文件。
-                            rel_key, ext = local, local.rsplit(".", 1)[-1].lower()
-        elif record_id:
-            media_store.ensure_gab_map(conn)
-            row = conn.execute(
-                "SELECT f.rel_key, f.ext, f.local FROM gab_record_map g "
-                "JOIN media_refs r ON r.record_id = g.gab_id "
-                "JOIN media_files f ON lower(f.rel_key) = lower(r.rel_key) "
-                "WHERE g.record_id = ? LIMIT 1", (str(record_id),)).fetchone()
-            if row is not None:
-                rel_key, ext, local = str(row[0]), str(row[1] or ""), str(row[2] or "")
-            else:
-                # (b) 映射查不到：从该记录正文里提取媒体路径样式子串再模糊匹配。
-                prow = conn.execute(
-                    "SELECT col_values FROM records WHERE id = ?", (str(record_id),)).fetchone()
-                if prow is not None:
-                    try:
-                        values = json.loads(prow[0] or "{}")
-                    except Exception:  # noqa: BLE001
-                        values = {}
-                    picked = ""
-                    for value in (values or {}).values():
-                        m = _MEDIA_PATH_RE.search(str(value or ""))
-                        if m:
-                            picked = m.group(0)
-                            break
-                    if picked:
-                        try:
-                            root = media_store.media_root(tid)
-                        except Exception:  # noqa: BLE001
-                            root = None
-                        if root is not None:
-                            local, candidates = _media_fuzzy_pick(tid, picked, root)
-                            if local:
-                                frow = conn.execute(
-                                    "SELECT rel_key, ext FROM media_files WHERE local = ? LIMIT 1",
-                                    (local,)).fetchone()
-                                if frow is not None:
-                                    rel_key, ext = str(frow[0]), str(frow[1] or "")
-                                else:
-                                    rel_key = local
-                                    ext = local.rsplit(".", 1)[-1].lower()
-                            elif not candidates:
-                                path = picked  # 供 (c) 报错候选的提示词
+                            # 落盘有文件但不在索引里：合成 rel_key 供现场识别。
+                            rel_key = local
+                            ext = local.rsplit(".", 1)[-1].lower()
+            # 采集端类型码（media_refs.kind）用于扩展名缺失时兜底
+            if not code:
+                nk = media_store.norm_key(hint).lower()
+                rr = conn.execute(
+                    "SELECT kind FROM media_refs WHERE lower(rel_key) = ? LIMIT 1",
+                    (nk,)).fetchone()
+                if rr is not None:
+                    code = str(rr[0] or "")
+
         if not rel_key:
-            # (c) 全失败：报错里附落盘目录的同扩展名/相似名候选。
-            hint = path or ""
-            if not hint and record_id:
-                hint = str(record_id)
+            # 落盘没有：查检材引用表，区分「未随检材提供」与「路径错了」。
+            nk = media_store.norm_key(hint).lower() if hint else ""
+            referenced = False
+            if nk:
+                referenced = conn.execute(
+                    "SELECT 1 FROM media_refs WHERE lower(rel_key) = ? LIMIT 1",
+                    (nk,)).fetchone() is not None
             try:
                 root = media_store.media_root(tid)
-                err_candidates = _media_candidates_for_error(conn, hint, hint, root)
+                err_candidates = _media_candidates_for_error(conn, hint, hint or str(record_id or ""), root)
             except Exception:  # noqa: BLE001
                 err_candidates = []
-            msg = "该记录没有关联的已登记媒体，或路径不在媒体索引里"
+            suffix = ""
             if err_candidates:
-                msg += ("；落盘目录里相近的文件有：" + "、".join(err_candidates)
-                        + "。请从 bcp_query 返回的原文里复制准确媒体路径后再试。")
-            raise _Err("record_not_found", msg)
-        out = {}
+                suffix = ("；落盘目录里相近的文件有：" + "、".join(err_candidates)
+                          + "。可据此核对路径。")
+            if referenced:
+                raise _Err(
+                    "media_unavailable",
+                    "媒体资源未随检材提供：检材引用了 "
+                    + (hint or str(record_id))
+                    + "，但包内没有对应文件，无法读取其内容。"
+                    + "这表示文件未导出/未落地，不等于该内容不存在；"
+                    + "不得据此写「没有这张图/这段录音」。请改用其他证据，"
+                    + "或请用户在数据中心补齐媒体文件后重导检材。" + suffix)
+            raise _Err(
+                "record_not_found",
+                "没有找到该路径对应的检材媒体引用，也没有落盘文件。"
+                + "请从 bcp_query 返回的原文里复制准确的媒体路径后再试。" + suffix)
+
+        out: dict = {}
         if candidates:
-            # 模糊命中的对账信息：模型据此知道实际用了哪个文件、还有什么候选。
             out["candidates"] = candidates
-        # 缓存命中：零成本直返
+        # 缓存命中：ok/empty/unsupported 都是结论，error 可重试（换 key 后）
         row = conn.execute(
-            "SELECT text, status, engine FROM media_texts WHERE rel_key = ?",
+            "SELECT text, status, engine, detail FROM media_texts WHERE rel_key = ?",
             (rel_key.lower(),)).fetchone()
-        if row is not None and str(row[1] or "") == "ok" and str(row[0] or "").strip():
-            kind = "video" if "+" in str(row[2] or "") else (
-                "image" if str(row[2] or "").startswith("vision") else "voice")
-            out.update({"rel": rel_key, "kind": kind, "status": "ok", "cached": True,
-                        "text": str(row[0])})
+        if row is not None and str(row[1] or "") in ("ok", "empty", "unsupported"):
+            out.update({
+                "rel": rel_key,
+                "kind": _media_kind_of(ext, str(row[2] or ""), code),
+                "status": str(row[1]),
+                "cached": True,
+                "text": str(row[0] or ""),
+                "detail": str(row[3] or ""),
+            })
             return out
-        # 未识别：现场调一次（视觉未配置时 describe 会返回 error detail）
-        kind = "video" if ext in media_asr.VIDEO_EXTS else "image"
-        info = media_deep.analyze_one(conn, tid, rel_key, local, kind)
+        # 现场识别：语音走 ASR，图片/视频走视觉；类型统一由 kind_of 判定。
+        kind = _media_kind_of(ext, "", code)
+        if kind == "voice":
+            try:
+                path_obj = media_store.media_root(tid) / str(local).replace("/", os.sep)
+                info = media_asr.transcribe_file(path_obj)
+            except Exception as exc:  # noqa: BLE001
+                info = {"status": "error", "text": "", "detail": str(exc)[:300]}
+            media_asr.save_text(conn, rel_key, info)
+        else:
+            info = media_deep.analyze_one(conn, tid, rel_key, local, kind)
         conn.commit()
-        out.update({"rel": rel_key, "kind": kind, "cached": False,
-                    "status": str(info.get("status") or "error"),
-                    "text": str(info.get("text") or ""),
-                    "detail": str(info.get("detail") or "")})
+        out.update({
+            "rel": rel_key, "kind": kind, "cached": False,
+            "status": str(info.get("status") or "error"),
+            "text": str(info.get("text") or ""),
+            "detail": str(info.get("detail") or ""),
+        })
         return out
+    finally:
+        conn.close()
+
+
+def _media_coverage(task_id) -> dict:
+    """检材级媒体可用性快照（只读，不触发任何识别）。
+
+    数据浏览器用它把「引用 / 落地 / 缺失 / 已识别」四条口径摆在一起，
+    避免把「检材引用了 3227 个媒体但一个都没导出」读成「没有媒体」。
+    """
+    from engine import media_digest
+
+    tid = str(task_id or "")
+    db_path = _task_db_path(tid)
+    if not db_path.exists():
+        raise _Err("task_not_found", f"task {tid} has no parsed data")
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return media_digest.coverage(conn)
     finally:
         conn.close()
 
@@ -2395,6 +2458,15 @@ _AMOUNT_RE = re.compile(r"\d[\d,\.]*\s*(?:元|万|块)")
 
 _SUSPICION_RANK = {"direct": 3, "suspicious": 2, "background": 1, "process": 0}
 
+# 证据等级（clues.evidence_grade）强弱序：边取所涉线索的最高档（W1.4）。
+# 「低可信·无直接佐证」不在表里——它比缺省还弱，不参与竞争，兜底为空串
+# （前端据此显示「未标注」，而不是把低可信冒充成已评级）。
+_GRADE_RANK = {"高可信": 3, "较高可信": 2, "间接可信": 1}
+
+
+def _grade_better(candidate: str, current: str) -> bool:
+    return _GRADE_RANK.get(str(candidate or ""), 0) > _GRADE_RANK.get(str(current or ""), 0)
+
 
 def _graph_kinds_of(clue_type: str, text: str) -> list:
     """关系维度 for one clue: normalised type first, keywords as fallback."""
@@ -2421,10 +2493,19 @@ def _graph_kinds_of(clue_type: str, text: str) -> list:
 
 
 def _graph_role_of(label: str, anchors: list) -> str:
-    """Coarse subject role for card styling: owner / person / group / account."""
+    """Coarse subject role for card styling.
+
+    W1.1：从 owner / person / group / account 扩到带 device——「设备/手机/IMEI」
+    在办案里是独立一类（同一台机器换卡后仍要能追），从前一律画成人形卡片，
+    图上分不出"这是个人还是台机器"。
+    判定顺序按"越具体越优先"：设备 > 群 > 账号 > 人。机主仍由 owner 覆盖。
+    """
     text = str(label or "")
     if any(word in text for word in ("本机", "机主", "本人", "持有人")):
         return "owner"
+    if any(word in text for word in ("设备", "IMEI", "imei", "MAC地址", "mac地址",
+                                     "手机", "平板", "电脑", "硬盘", "U盘")):
+        return "device"
     if "@chatroom" in text or "群" in text:
         return "group"
     if "账号" in text or "账户" in text or "号码" in text:
@@ -2437,6 +2518,28 @@ def _graph_role_of(label: str, anchors: list) -> str:
 def _anchor_of(text: str) -> list:
     """Pull deterministic identity anchors (wxid / phone) out of free text."""
     return sorted(set(_ANCHOR_RE.findall(str(text or ""))))
+
+
+def _node_note(what: str, violation: str, narrative: str) -> str:
+    """主体卡片第三行：这个人"因什么事进来"的一句话。
+
+    取该主体所涉线索里可疑度最高那条的 what（动词短语，本身就是一句话）；
+    what 为空才退到 narrative 首句。绝不在这里做二次概括——那是模型干的活，
+    拼出来的句子读着像结论、证据里却找不到对应原文。
+
+    图谱是"线索的图"，一个主体可能牵涉很多事，所以只存一句、存最重的那句：
+    卡片是入口，完整叙述在右侧抽屉里。
+    """
+    text = str(what or "").strip()
+    if not text:
+        body = re.sub(r"\s+", " ", str(narrative or "")).strip()
+        cut = re.split(r"[。！？!?\n]", body, maxsplit=1)[0].strip()
+        text = cut
+    if not text:
+        return ""
+    text = re.sub(r"^(其|该|此人|本人)", "", text).strip("，,。；; ")
+    return text[:42]
+
 
 
 # label 归一化的修饰词黑名单：出现在 2-4 字汉字段里就跳过（不是人名）。
@@ -2492,6 +2595,26 @@ def _lstrip_seams(text: str) -> str:
     return out.strip()
 
 
+def _multi_subject_hint(who: str, with_whom: str) -> str:
+    """Catch a `who` that still holds two subjects — a wording guard, not a gate.
+
+    Only fires when `who` visibly joins names with 与/及/、 **and** with_whom is
+    empty: that is exactly the shape that makes the relationship graph draw two
+    people as one node. A single-subject clue never matches, so the hint cannot
+    pressure the model into inventing a counterpart for records that genuinely
+    have only one party — which is why with_whom is deliberately NOT part of
+    clue_missing_elements.
+    """
+    if str(with_whom or "").strip():
+        return ""
+    text = str(who or "").strip()
+    if not re.search(r"[与及]|、", text):
+        return ""
+    return ("who looks like it holds more than one subject: keep ONE subject in who "
+            "and list the others in with_whom - the relationship graph takes each "
+            "subject from one field, so a two-name who becomes a single node")
+
+
 def _cluster_key_of(finding: dict) -> str:
     """Event cluster key: normalised subject + clue type + date bucket.
 
@@ -2499,7 +2622,11 @@ def _cluster_key_of(finding: dict) -> str:
     主体或日期缺失返回空串——不可分性的条目保持独立，不硬聚。
     """
     who = str(finding.get("who") or "").strip()
-    subject = _normalize_label(who) if who else ""
+    # 括注是身份说明（「机主（微信 Gjy100428，桂林瓦窑）」），不是主体名的一部分。
+    # 直接归一会把「机主（微信 Gjy100428，桂林瓦窑）」整串当主体，同一人换个括注
+    # 就换一簇；实测得到的键是「微信 Gjy100428，桂林瓦窑）|涉故意伤害|2026-06-07」，
+    # 后半截括号还留在里面。先取括号前再归一，与 _report_subject_label 同一口径。
+    subject = _normalize_label(re.split(r"[（(]", who)[0]) if who else ""
     if not subject:
         return ""
     date_match = re.search(
@@ -2624,6 +2751,8 @@ def _build_graph(req: dict) -> dict:
                 "suspicion_top": "", "kinds": [], "aliases": [],
                 "role": _graph_role_of(label, anchors),
                 "_refs": [], "_seen": set(),
+                # 卡片第三行的一句话：取该主体最重的那条线索的 what。
+                "_note": "", "_note_rank": -1,
             }
         for a in anchors:
             anchor_map.setdefault(a, key)
@@ -2639,14 +2768,43 @@ def _build_graph(req: dict) -> dict:
                 node["aliases"].append(label)
         return node
 
+    clue_total = 0
     for tid in task_ids:
         conn = sqlite3.connect(str(_task_db_path(tid)))
         try:
             rows = conn.execute(
-                "SELECT id, type, evidence, extra FROM clues").fetchall()
+                "SELECT id, type, evidence, evidence_grade, record_ids, extra, source "
+                "FROM clues").fetchall()
+            # W1.2 线索时间：clues 自己没有时间列，时间在它引用的原始记录上。
+            # records.occur_ts 是绝对 Unix 秒（UTC 锚点），跨检材可比；occur_local
+            # 是本地可读串，直接拿来展示。只按被引用的 id 批量反查，不做全表扫描。
+            wanted: set = set()
+            for row in rows:
+                raw = row[4]
+                if not raw:
+                    continue
+                try:
+                    refs_raw = _json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(refs_raw, list):
+                    for rid in refs_raw:
+                        if isinstance(rid, (str, int)):
+                            wanted.add(str(rid))
+            stamps: dict = {}
+            wanted_list = sorted(wanted)
+            for start in range(0, len(wanted_list), 800):
+                chunk = wanted_list[start:start + 800]
+                ph = ",".join("?" * len(chunk))
+                for rid, ots, olocal in conn.execute(
+                        f"SELECT id, occur_ts, occur_local FROM records WHERE id IN ({ph})",
+                        chunk):
+                    if ots is None:
+                        continue
+                    stamps[str(rid)] = (float(ots), str(olocal or ""))
         finally:
             conn.close()
-        for cid, ctype, evidence, extra in rows:
+        for cid, ctype, evidence, grade, rec_json, extra, src in rows:
             try:
                 em = _json.loads(extra or "{}")
             except Exception:
@@ -2663,10 +2821,23 @@ def _build_graph(req: dict) -> dict:
             violation = str(em.get("violation") or "")
             suspicion = str(em.get("suspicion") or "")
             narrative = re.sub(r"\s+", " ", str(em.get("narrative") or evidence or "")).strip()
+            # 一条线索的时间 = 它引用的记录里最早的那个（同一线索的多条记录通常
+            # 是同一件事在不同模块的落地）。取不到就留空，不拿线索写入时间冒充。
+            clue_stamp = None
+            if rec_json:
+                try:
+                    refs_list = _json.loads(rec_json)
+                except Exception:
+                    refs_list = []
+                if isinstance(refs_list, list):
+                    picked = [stamps[str(r)] for r in refs_list if str(r) in stamps]
+                    if picked:
+                        clue_stamp = min(picked, key=lambda pair: pair[0])
             who_subs = _graph_subjects(who)
             whom_subs = _graph_subjects(whom)
             if not who_subs and not whom_subs:
                 continue
+            clue_total += 1
             kinds = _graph_kinds_of(ctype, " ".join([str(ctype or ""), what, violation, narrative]))
             # with_whom 没有可解析主体时，只落节点不落边。
             for label, segment in who_subs + whom_subs:
@@ -2687,6 +2858,14 @@ def _build_graph(req: dict) -> dict:
                         node["kinds"].append(kind)
                 if _SUSPICION_RANK.get(suspicion, 0) > _SUSPICION_RANK.get(node["suspicion_top"], 0):
                     node["suspicion_top"] = suspicion
+                # 卡片一句话：只在可疑度更高时才重算（rank 最多升 3 次，
+                # 避免对每条线索都跑一遍正则）。
+                note_rank = _SUSPICION_RANK.get(suspicion, 0)
+                if note_rank > node["_note_rank"]:
+                    note_text = _node_note(what, violation, narrative)
+                    if note_text:
+                        node["_note"] = note_text
+                        node["_note_rank"] = note_rank
             # 关系边：who → whom（有向配对计数聚合，方向即资金/联络流向）。
             if whom_subs:
                 # 资金口径看行为词，不再要求 suspicion=direct（分级是价值判断，
@@ -2703,17 +2882,41 @@ def _build_graph(req: dict) -> dict:
                         right = node_for(wr, _anchor_of(wr) or _anchor_of(wr_segment))
                         if left["key"] == right["key"]:
                             continue
-                        ek = (left["key"], right["key"])
+                        # W1.3：一对人只画一条关系。旧实现 A→B 与 B→A 各存一条，
+                        # 图上两条弧叠在一起，一条真实关系看着像两条。方向不丢：
+                        # _ab/_ba 各记次数，最后归成 dir（both/ab/ba）给箭头用。
+                        pair = (left["key"], right["key"])
+                        ek = pair if pair[0] <= pair[1] else (pair[1], pair[0])
                         edge = edges.get(ek)
                         if edge is None:
                             edge = edges[ek] = {
                                 "a": ek[0], "b": ek[1], "type": edge_type,
                                 "weight": 0, "clue_ids": [], "tasks": [],
-                                "kinds": [], "suspicion": "", "sample": narrative[:160],
+                                "kinds": [], "suspicion": "",
+                                # W13.4：摘录从 160 字放宽到 600，前端按句截断并支持
+                                # 展开；160 字常在句子中间断掉，抄进报告读不通。
+                                "sample": narrative[:600],
+                                "grade": "",
+                                "_ab": 0, "_ba": 0,
+                                "_first": None, "_last": None,
+                                "_sources": set(),
                             }
                         if edge_type == "transfer":
                             edge["type"] = "transfer"
                         edge["weight"] += 1
+                        if pair == ek:
+                            edge["_ab"] += 1
+                        else:
+                            edge["_ba"] += 1
+                        # W1.2：边的时间取所涉线索的 min/max；一条都没有就留空。
+                        if clue_stamp is not None:
+                            if edge["_first"] is None or clue_stamp[0] < edge["_first"][0]:
+                                edge["_first"] = clue_stamp
+                            if edge["_last"] is None or clue_stamp[0] > edge["_last"][0]:
+                                edge["_last"] = clue_stamp
+                        if _grade_better(str(grade or ""), edge["grade"]):
+                            edge["grade"] = str(grade or "")
+                        edge["_sources"].add(f"{tid}:{src or ''}")
                         if len(edge["clue_ids"]) < 8 and int(cid) not in edge["clue_ids"]:
                             edge["clue_ids"].append(int(cid))
                         if tid not in edge["tasks"]:
@@ -2815,12 +3018,32 @@ def _build_graph(req: dict) -> dict:
             right = resolve(edge["b"])
             if left == right:
                 continue
-            edge["a"], edge["b"] = left, right
-            target = merged.get((left, right))
+            # 归并后同一条边可能落到同一对方上，key 必须重新排序，否则
+            # (A,B) 与 (B,A) 又会并存——刚合并完又分叉。
+            pair = (left, right)
+            ek = pair if pair[0] <= pair[1] else (pair[1], pair[0])
+            edge["a"], edge["b"] = ek
+            target = merged.get(ek)
             if target is None:
-                merged[(left, right)] = edge
+                merged[ek] = edge
                 continue
             target["weight"] += edge["weight"]
+            target["_ab"] = int(target.get("_ab", 0)) + int(edge.get("_ab", 0))
+            target["_ba"] = int(target.get("_ba", 0)) + int(edge.get("_ba", 0))
+            for slot in ("_first", "_last"):
+                cand = edge.get(slot)
+                cur = target.get(slot)
+                if cand is None:
+                    continue
+                if cur is None:
+                    target[slot] = cand
+                elif slot == "_first" and cand[0] < cur[0]:
+                    target[slot] = cand
+                elif slot == "_last" and cand[0] > cur[0]:
+                    target[slot] = cand
+            if _grade_better(str(edge.get("grade") or ""), str(target.get("grade") or "")):
+                target["grade"] = edge["grade"]
+            target["_sources"] = set(target.get("_sources") or set()) | set(edge.get("_sources") or set())
             for cid in edge["clue_ids"]:
                 if len(target["clue_ids"]) < 8 and cid not in target["clue_ids"]:
                     target["clue_ids"].append(cid)
@@ -2851,6 +3074,10 @@ def _build_graph(req: dict) -> dict:
         n["clue_refs"] = n.pop("_refs")
         n.pop("_seen", None)
         n["kinds"] = [k for k in _GRAPH_KINDS if k in n["kinds"]]
+        # 卡片第三行的一句话（"这个人因什么事进来"）。空串表示该主体所涉线索
+        # 都没有 what/narrative，前端退化成只显示身份锚，不编造。
+        n["note"] = n.pop("_note", "")
+        n.pop("_note_rank", None)
         # 标题可能在回并时变过（账号串 → 人名），角色按最终标题重算。
         n["role"] = _graph_role_of(n["label"], n["anchors"])
         if len(n["tasks"]) > 1:
@@ -2859,6 +3086,24 @@ def _build_graph(req: dict) -> dict:
     for e in edge_list:
         e["tasks"] = sorted(e["tasks"])
         e["kinds"] = [k for k in _GRAPH_KINDS if k in e["kinds"]]
+        # W1.3 方向归并：两个方向都出现过 → both；只有 a→b → ab；只有 b→a → ba。
+        # a/b 是字典序排列，所以「ab」的含义是"从字典序靠前的主体指向靠后的"，
+        # 前端画箭头前按 dir_count 判断要不要双头，避免把单向资金画成双向。
+        ab = int(e.pop("_ab", 0))
+        ba = int(e.pop("_ba", 0))
+        e["dir"] = "both" if (ab > 0 and ba > 0) else ("ab" if ab > 0 else "ba")
+        e["dir_count"] = {"ab": ab, "ba": ba}
+        # W1.2：时间只在这个主体对确实带着时间锚时才给；否则空串，前端写「未标注」。
+        first = e.pop("_first", None)
+        last = e.pop("_last", None)
+        e["first_ts"] = round(first[0], 3) if first else None
+        e["first_local"] = first[1] if first else ""
+        e["last_ts"] = round(last[0], 3) if last else None
+        e["last_local"] = last[1] if last else ""
+        # W1.4：来源数 = 不同 (检材, 模块) 组合数，不是线索条数——同一条线索被
+        # 重复计入会虚抬"多少个来源印证"。
+        e["sources"] = len(e.pop("_sources", set()))
+        e["grade"] = str(e.get("grade") or "")
         if len(e["tasks"]) > 1:
             e["cross_task"] = True
     same_name_hints = [
@@ -2871,6 +3116,10 @@ def _build_graph(req: dict) -> dict:
         "edges": edge_list,
         "same_name_hints": same_name_hints,
         "merged_anchors": len(anchor_map),
+        # 图谱实际收录的线索数（去重后的条目，不含被过滤的待核观察）。
+        # 前端「基于 N 条线索」用它，不能用节点 clue_count 求和——同一线索
+        # 涉及 3 个主体会在 3 个节点上各记一次，求和等于把数据量吹三倍。
+        "total_clues": clue_total,
         "kinds": [
             {"key": kind, "edges": sum(1 for e in edge_list if kind in e["kinds"])}
             for kind in _GRAPH_KINDS
@@ -3023,6 +3272,8 @@ def _build_report(req: dict) -> dict:
     clue_total = 0
     records_total = 0
     media_pending_total = 0  # 未识别媒体条数：报告要能自证「没看到的媒体有多少」
+    chat_orphan_total = 0   # 挂不到任何会话的聊天行：报告要能自证「有多少消息没进会话」
+    chat_orphan_apps: dict = {}
     span_from: str = ""
     span_to: str = ""
     low_grade_ids: list = []
@@ -3056,7 +3307,7 @@ def _build_report(req: dict) -> dict:
                 modules = 0
             try:
                 from engine import media_digest
-                media_cov = media_digest.coverage(conn)
+                media_cov = _media_progress(media_digest.coverage(conn))
             except Exception:
                 media_cov = {}
             try:
@@ -3224,6 +3475,15 @@ def _build_report(req: dict) -> dict:
                 "task": tid,
             })
 
+        # 聊天覆盖：进会话树 vs 挂不到会话（采集端没记对方账号/群ID）。
+        chat_cov = _chat_coverage(tid)
+        chat_orphan_total += int(chat_cov.get("not_in_conversations") or 0)
+        for _app in chat_cov.get("apps") or []:
+            _n = int(_app.get("not_in_conversations") or 0)
+            _name = str(_app.get("app") or _app.get("app_code") or "")
+            if _n and _name:
+                chat_orphan_apps[_name] = chat_orphan_apps.get(_name, 0) + _n
+
         tasks_out.append({
             "task_id": tid,
             "archive_name": str(meta.get("archive_name") or f"task_{tid}"),
@@ -3235,6 +3495,7 @@ def _build_report(req: dict) -> dict:
             "time_from": day_min, "time_to": day_max,
             # 媒体识别覆盖度 [已处理, 总量] × 图片/视频/语音（引擎 media_digest 口径）
             "media": media_cov or {},
+            "chat": chat_cov,
         })
         records_total += records
         if media_cov:
@@ -3393,6 +3654,17 @@ def _build_report(req: dict) -> dict:
                       "结论不应建立在这些媒体的内容上；需要时先跑批量识别再重分析。",
         },
     ]
+    if chat_orphan_total:
+        gaps.append({
+            "kind": "chat_unattributed",
+            "label": "无法归入会话的聊天消息",
+            "count": chat_orphan_total,
+            "detail": "采集端未记录对方账号/群ID 的聊天行（多为已删除恢复的消息与系统提示）："
+                      + "、".join(f"{name} {count} 条" for name, count in
+                                  sorted(chat_orphan_apps.items(), key=lambda kv: -kv[1]))
+                      + "。它们在各聊天模块的原始数据表中可检索，但不属于任何会话，"
+                        "报告中不得归到具体人或会话名下。",
+        })
 
     kept_keys = {n["key"] for n in kept_nodes}
     return {
@@ -3546,6 +3818,11 @@ def _read_clues_by_ids(req: dict) -> dict:
                 "with_whom": str(em.get("with_whom") or ""),
                 "violation": str(em.get("violation") or ""),
                 "suspicion": str(em.get("suspicion") or ""),
+                # W13.5 断言分级：图上一句"张三向李四转账"到底有原文还是模型
+                # 推出来的，必须能分辨。缺 claim_type 的按有无锚降级：无锚观察
+                # 视为推断，其余视为事实（线索本身就是从记录抽的）。
+                "claim": str(em.get("claim_type") or (
+                    "INFERENCE" if em.get("unanchored_observation") else "FACT")),
             })
     return {"clues": out}
 
@@ -4057,7 +4334,15 @@ def _read_chat_index(task_id: str) -> dict:
             except Exception as exc:
                 logger.warning("chat conversations failed for %s/%s: %s", task_id, code, exc)
                 conversations[code] = []
-    return {"platforms": platforms, "accounts": accounts, "conversations": conversations}
+        # 进不了会话树的聊天行计数（对方账号/应用码为空）。树上看不到它们，
+        # 不带上这一格，界面就会把「进了树的条数」当成该应用的全部消息。
+        try:
+            unattributed = store.get_chat_unattributed()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("chat unattributed failed for %s: %s", task_id, exc)
+            unattributed = None
+    return {"platforms": platforms, "accounts": accounts, "conversations": conversations,
+            "unattributed": unattributed}
 
 
 def _chat_conversations(task_id: str, app_code: str, owner_account: str = "",
@@ -4134,7 +4419,8 @@ def _record_summaries(task_id: str, record_ids: list) -> dict:
     """批量记录摘要：复核列表用。返回 {record_id: {time, module_label, excerpt}}。
 
     每条只取展示必需的三样——可读时间、模块中文名、正文截断（优先聊天正文
-    H040001，退回首个长文本列），整体截到 120 字。缺记录的 id 不在结果里。"""
+    H040001，退回首个长文本列），整体截到 400 字（前端展示层各自再截；
+    400 也保证引用块反查「正文含引文」时，长消息中后段的引文能匹配到）。"""
     db_path = _task_db_path(task_id)
     if not db_path.exists():
         raise _Err("task_not_found", f"task {task_id} has no parsed data")
@@ -4167,7 +4453,7 @@ def _record_summaries(task_id: str, record_ids: list) -> dict:
                 out[rid] = {
                     "time": str(occur or col_vals.get("B060015") or col_vals.get("B040029") or "-"),
                     "module_label": label,
-                    "excerpt": excerpt[:120],
+                    "excerpt": excerpt[:400],
                 }
     finally:
         conn.close()
@@ -4816,12 +5102,18 @@ def _op_save_clue(req: dict) -> dict:
         finding["session_id"] = session_id
     if when_norm is not None:
         finding["when_normalized"] = when_norm
+    # 写侧自检（不是闸）：who 里串了两个人且 with_whom 空 → 图谱会把两人画成一个点。
+    # 只提示不拒收；单主体线索不会命中，避免逼模型编造对方主体。
+    subject_hint = _multi_subject_hint(
+        finding.get("who"), finding.get("with_whom"))
     # ── dry_run 出口：不写库，返回组合预览 ────────────────────────────────
     if dry_run:
         blocking = [p for p in precheck if p["severity"] == "blocking"]
         warnings = [p["message"] for p in precheck if p["severity"] == "warning"]
         if citation_warning:
             warnings.append(citation_warning)
+        if subject_hint:
+            warnings.append(subject_hint)
         dup = None
         if not blocking:
             # 判重预告：insert_clue 的 T1/T2 语义，让模型提交前就知道「这条已在库」。
@@ -4868,6 +5160,8 @@ def _op_save_clue(req: dict) -> dict:
     # 已有的那条。照常成功响应，但带上 duplicate 标记与提示——模型看到「这条
     # 已存在」就不会换措辞再交第三遍。
     dup_level = clue.pop("duplicate", None)
+    # 提示统一在这里汇一次：三处返回分支（缺要素 / 判重 / 正常）共用同一份 warnings。
+    hints = [text for text in (citation_warning, subject_hint) if text]
     # 缺失要素回显（二期定向补证）：入库口推导的 missing_elements 直接出现在
     # 工具输出里，模型交完线索立刻知道「还缺什么、往哪查」。时地（when/where）
     # 缺失只提示不强求——线上交易常没有地点，硬补会逼模型编造。
@@ -4894,8 +5188,8 @@ def _op_save_clue(req: dict) -> dict:
             "missing_elements": missing_now,
             "note": hint,
         }
-        if citation_warning:
-            result["warnings"] = [citation_warning]
+        if hints:
+            result["warnings"] = hints
         return result
     if dup_level:
         result = {
@@ -4907,16 +5201,16 @@ def _op_save_clue(req: dict) -> dict:
                      f"(duplicate: {dup_level}); no new row was filed. Do not resubmit it - "
                      "reference this id in your report and move on to the next finding"),
         }
-        if citation_warning:
-            result["warnings"] = [citation_warning]
+        if hints:
+            result["warnings"] = hints
         return result
     result = {
         "clue": clue,
         "record_refs": refs,
         "corroborating_sources": sources,
     }
-    if citation_warning:
-        result["warnings"] = [citation_warning]
+    if hints:
+        result["warnings"] = hints
     return result
 
 
@@ -6027,11 +6321,15 @@ _PRIOR_WORK_HEADLINE = 60
 def _prior_work(task_id: str) -> dict:
     """One small card describing what analysis has already covered.
 
-    Four sections, all cheap aggregations over the clue library:
+    Five sections, all cheap aggregations over the clue library:
       totals    — grade distribution + folded count (quality-flagged);
       clusters  — A/B-grade subject clusters (who+type+month), TOP N by grade;
       chains    — saved event chains;
-      modules   — module coverage map: which record modules carry zero clues.
+      modules   — module coverage map: which record modules carry zero clues;
+      media     — identification progress AND file availability. The second
+                  half exists because a package can reference 3227 media and
+                  ship none of them: without it the model reads "0 files" as
+                  "no media" and reports the content does not exist.
     Memoized against the task version via _cached (caller does that).
     """
     db_path = _task_db_path(task_id)
@@ -6105,6 +6403,18 @@ def _prior_work(task_id: str) -> dict:
                       "SELECT id, title, time_start, time_end, clue_ids"
                       " FROM event_chains ORDER BY created_at LIMIT 20")] \
             if _has_table(conn, "event_chains") else []
+
+        # ── 媒体：识别进度 + 文件可用性 ──
+        # 两个分母不同，不能只报一个：进度看「落地文件里识别了多少」，
+        # 可用性看「检材引用里有多少文件真的随包给了」。采集包常见
+        # referenced>0 / materialized=0，此时「没识别」是无源可识别，
+        # 模型必须说「未随检材提供」而不是「没有」。
+        media_info: dict = {}
+        try:
+            from engine import media_digest
+            media_info = media_digest.coverage(conn)
+        except Exception as exc:  # noqa: BLE001 - 统计失败不挡态势卡
+            logger.debug("媒体覆盖度附加失败: %s", exc)
     finally:
         conn.close()
 
@@ -6124,7 +6434,85 @@ def _prior_work(task_id: str) -> dict:
         "chains": chains,
         "modules": {"total": len(module_names), "covered": len(covered),
                     "blank": blank},
+        # 识别进度 image/video/voice=[已处理,落地总数]；availability 为文件可用性
+        # （分母=检材引用）。has_files=false 时任何“没识别”都要表述成
+        # “资源未随检材提供”，而不是“没有该媒体”。
+        "media": media_info,
+        # 聊天覆盖：进会话树的条数 vs 挂不到会话的条数。会话视图看不到后者的
+        # 存在，模型据此才不会把「会话里没有」写成「没有」。
+        "chat": _chat_coverage(task_id),
     }
+
+
+def _media_progress(media_cov) -> dict:
+    """从 media_digest.coverage() 里只取「识别进度」三对 [已处理, 落地总数]。
+
+    coverage() 还带 availability（文件可用性）一节。报告的每检材 media 字段与
+    media_pending 求和历来只认 image/video/voice 三对数值——曾因新加的节漏进
+    ``for d, t in media_cov.values()`` 的解包而让整份报告导出抛 ValueError。
+    形状在这里钉死，后续 coverage() 再加字段也不会漏进报告。
+    """
+    out: dict = {}
+    for kind in ("image", "video", "voice"):
+        pair = (media_cov or {}).get(kind)
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            out[kind] = [int(pair[0] or 0), int(pair[1] or 0)]
+    return out
+
+
+def _chat_coverage(task_id: str) -> dict:
+    """聊天覆盖概况：各应用进了会话树多少条、挂不到任何会话多少条。
+
+    挂不到会话的行（采集端没记对方账号/群ID）在 bcp_query 里查得到，但任何按
+    会话读取的工具都打开不了它们。任何异常降级为空 dict——它是概况卡的附注，
+    不能反过来让整张卡失败。
+    """
+    try:
+        with _open(task_id) as store:
+            platforms = store.get_chat_platforms()
+            unattributed = store.get_chat_unattributed()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("chat coverage failed for %s: %s", task_id, exc)
+        return {}
+    missing = {str(item.get("app_code") or ""): item
+               for item in (unattributed.get("apps") or [])}
+    apps = []
+    for platform in platforms:
+        code = str(platform.get("app_code") or "")
+        if not code or code == "unknown":
+            continue
+        entry = {
+            "app": str(platform.get("app_name") or code),
+            "app_code": code,
+            "in_conversations": int(platform.get("total_messages") or 0),
+            "conversations": int(platform.get("conversation_count") or 0),
+            "not_in_conversations": int(platform.get("unattributed_messages") or 0),
+        }
+        detail = missing.get(code)
+        if detail and int(detail.get("no_peer") or 0) > 0:
+            entry["not_in_conversations_detail"] = {
+                "system_notices": int(detail.get("system_msgs") or 0),
+                "deleted": int(detail.get("deleted_msgs") or 0),
+                "first_time": str(detail.get("first_time") or ""),
+                "last_time": str(detail.get("last_time") or ""),
+            }
+        apps.append(entry)
+    out = {
+        "chat_rows": int(unattributed.get("chat_total") or 0),
+        "in_conversations": int(unattributed.get("in_tree") or 0),
+        "not_in_conversations": int(unattributed.get("unattributed") or 0),
+        "apps": apps,
+    }
+    if out["not_in_conversations"] > 0:
+        out["note"] = (
+            "not_in_conversations counts chat rows whose 对方账号/群ID was never recorded "
+            "by the extraction tool (mostly deleted-recovered messages and system notices), "
+            "so they belong to NO conversation: conversation views cannot open them, yet "
+            "bcp_query over the chat modules (private 020500/030400, group 020600) does return "
+            "them. Never assign such a row "
+            "to a person or a chat, and never conclude a chat 'contains no such message' "
+            "from the conversation view alone.")
+    return out
 
 
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -7288,12 +7676,18 @@ def _op_report_path(req: dict) -> dict:
     return {"path": str(path), "size_bytes": path.stat().st_size, "format": fmt}
 
 
-def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None, query: str = "") -> dict:
+def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None, query: str = "",
+            orphan: str = "") -> dict:
     """One page of parsed records from a module, ordered by physical row order.
 
     两种翻页方式：`cursor`（上一页的 rowid，用于游标流式读）与 `offset`
     （页码跳转）。页码模式额外回吐 `total`，让表格能画出「共 N 条」和页数。
     `query` 非空时按值级归一化文本做模块内检索，口径与 `_search` 一致。
+
+    ``orphan`` 非空时只返回**挂不到任何会话**的聊天行（对方账号/群ID 为空），
+    值是应用码，``"*"`` 表示不限应用。数据页「另有 N 条未归属」标签点进来用：
+    不加这个过滤，用户会被丢进几万行的原始记录表里自己找那两千多条。
+    与 chat_unattributed 的计数口径一致（私聊 B060002 / 群聊 B040017）。
     """
     db_path = _task_db_path(task_id)
     if not db_path.exists():
@@ -7309,6 +7703,7 @@ def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None
     if query:
         from engine.storage import norm_for_search, _escape_like
         keyword = norm_for_search(query)
+    orphan = str(orphan or "").strip()
     conn = sqlite3.connect(str(db_path))
     try:
         cols = _module_columns(conn, module_code)
@@ -7318,6 +7713,16 @@ def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None
         if keyword:
             where += " AND search_text LIKE ? ESCAPE '\\'"
             params.append("%" + _escape_like(keyword) + "%")
+        if orphan:
+            from engine.chat_schema import is_chat, peer_field_of
+            if not is_chat(module_code):
+                raise _Err("invalid_request",
+                           f"orphan filter only applies to chat modules, got {module_code or '(empty)'}")
+            peer_key = peer_field_of(module_code)
+            where += (f" AND COALESCE(TRIM(json_extract(col_values,'$.{peer_key}')),'') = ''")
+            if orphan != "*":
+                where += " AND COALESCE(TRIM(json_extract(col_values,'$.B040006')),'') = ?"
+                params.append(orphan)
         total = None
         if cursor:
             try:
@@ -7836,6 +8241,8 @@ async def _handle(req: dict) -> None:
         elif op == "mediaMaterialize":
             result = await asyncio.to_thread(
                 _media_materialize, req.get("taskId"), req.get("rel") or "")
+        elif op == "mediaCoverage":
+            result = await asyncio.to_thread(_media_coverage, req.get("taskId"))
         elif op == "mediaTranscribe":
             # 转写要等的是语音链的预热（ASR 冷启动实测能到几十秒），不是视觉链。
             # A1 豁免：action=status 只是查进度快照，不碰 ASR 模型——预热窗口内
@@ -7882,7 +8289,8 @@ async def _handle(req: dict) -> None:
         elif op == "browse":
             result = await asyncio.to_thread(
                 _browse, req.get("taskId"), req.get("module_code"),
-                req.get("cursor"), req.get("limit"), req.get("offset"), req.get("query") or "")
+                req.get("cursor"), req.get("limit"), req.get("offset"), req.get("query") or "",
+                req.get("orphan") or "")
         elif op == "locate":
             result = await asyncio.to_thread(
                 _locate_record, req.get("taskId"), req.get("record_id") or "")

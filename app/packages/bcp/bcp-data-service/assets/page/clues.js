@@ -812,6 +812,13 @@
       + moreBtn
   }
 
+  /** 步骤正文的逐字原文（方案A）：narrative 上位后，原文仍要一眼可查——
+   * 服务端串句是概括，研判引用必须落在逐字证据上。正文已完整包含原文时
+   * （narrative 为空回落显示 evidence、或叙述整句收录了原文）不重复渲染。 */
+  function origTextOf(clue) {
+    return tidy(String(clue.evidence || '')).replace(/\s*\|\s*/g, ' · ')
+  }
+
   /** 单步时间轴行：时间在左、人名+关系标签在步首、正文右侧——平铺脉络与
    * 阶段组共用，保证两种形态长得完全一样。full=全文形态（正文不截断）。
    * 「全文」按钮带 chainId:clueId，委托端按线索 id 精确展开这一步的正文。 */
@@ -832,6 +839,24 @@
     // 全文形态不再截断；截断形态保留 96 字省略 + 展开入口。
     const isClipped = !full && body.length > 96
     if (isClipped) body = body.slice(0, 96) + '…'
+    // 逐字原文紫块（与阶段链「原话印证」同款）：概括句下方的印证块，
+    // 有记录锚点时整块可点 → 右侧滑出原文小窗（聊天=完整对话，表格=字段表）。
+    // 引文给全文（data-quote），版面最多铺 160 字，与阶段链一致；正文已完整
+    // 包含原文时（narrative 为空回落显示 evidence）不重复渲染。
+    const evFull = origTextOf(clue)
+    const anchored = Array.isArray(clue.record_ids) && clue.record_ids.length > 0
+    const origShown = evFull.length >= 4
+      && body.replace(/\s+/g, '').indexOf(evFull.replace(/\s+/g, '')) < 0
+    const origHtml = origShown
+      ? '<div class="ev-ref' + (anchored ? ' link' : '') + '"'
+        + (anchored
+          ? ' role="button" tabindex="0" data-quote-ref="1" data-quote="' + esc(evFull) + '"'
+            + ' title="点击查看这段话所在的原始记录"'
+          : ' title="该线索未绑定原文记录，暂不能跳原文"')
+        + '><p class="ev-ref-q">「' + esc(evFull.slice(0, 160)) + (evFull.length > 160 ? '…' : '') + '」</p>'
+        + (anchored ? '<span class="ev-ref-go">' + MORE.arrow + '查看原文</span>' : '')
+        + '</div>'
+      : ''
     const top = (who.length > 0 || rel.length > 0)
       ? '<div class="ev-step-top">'
         + (who.length > 0 ? '<b class="ev-step-who">' + esc(who) + '</b>' : '')
@@ -846,7 +871,7 @@
       + '<span class="ev-step-when">' + (when.length > 0 ? esc(when) : '—') + '</span>'
       + '<span class="ev-step-rail"><i></i></span>'
       + '<div class="ev-step-body">' + top
-      + '<div class="ev-step-text">' + esc(body) + '</div>' + more
+      + '<div class="ev-step-text">' + esc(body) + '</div>' + origHtml + more
       + '</div></li>'
   }
 
@@ -1994,14 +2019,37 @@
   }
 
   /** 点击引用块的入口（事件链/时间线的原话印证）：quote 反查 → 直入口。
-   *  反查不到目标时 toast（旧链或引用已失效），不打扰小窗。 */
-  function openQuotePane(chain, group, ref) {
+   *  反查不到目标时 toast（旧链或引用已失效），不打扰小窗。
+   *  线索常绑多条记录（整段对话弧线），record_ids[0] 未必是引文所在那条
+   *  （实测引文在第 4 条、[0] 是平台合规提示）——先用记录摘要挑出正文
+   *  真正含引文的记录再开窗，摘要读不到才退回 refs[0]。 */
+  async function openQuotePane(chain, group, ref) {
     const target = quoteRefTarget(chain, group, ref)
     if (target === null) {
       toast('这段引用暂时定位不到原始记录（旧链或引用已失效）')
       return
     }
-    openRecordPane(target.clue.task_id || chain._task || '', target.recordId, {
+    const clue = target.clue
+    const refs = Array.isArray(clue.record_ids) ? clue.record_ids : []
+    let recordId = target.recordId
+    const nq = normQuote(ref.quote)
+    if (refs.length > 1 && nq.length >= 4) {
+      try {
+        const payload = await api('recordSummaries', {
+          task: clue.task_id || chain._task || '',
+          ids: refs.slice(0, 60).join(','),
+        })
+        const summaries = (payload && payload.summaries) || {}
+        const hit = refs.find((rid) => {
+          const brief = summaries[rid]
+          return brief && normQuote(brief.excerpt).indexOf(nq) >= 0
+        })
+        if (hit) recordId = hit
+      } catch {
+        // 摘要读不到不是错误：退回 refs[0]，小窗本身照常打开。
+      }
+    }
+    openRecordPane(clue.task_id || chain._task || '', recordId, {
       quote: String(ref.quote || ''),
       note: String(ref.note || ''),
     })
@@ -2105,6 +2153,8 @@
       renderQuotePane()
       // 目标消息滚到窗口中间并高亮（browse 页 focusChatAnchor 的同款做法，
       // 但滚动容器是小窗自己的 .qp-msgs，不动外层页面）。
+      // 高亮优先级：正文真正含引文的消息 > jumpId 锚点记录——引用块点开时
+      // 用户要的是「这句话在哪」，锚点只是兜底。
       window.requestAnimationFrame(() => {
         const box = qs('#clQuotePane .qp-msgs')
         if (box === null) return
@@ -2112,9 +2162,20 @@
           ? box.querySelector('.qp-bubble[data-record="' + pane.anchorId.replace(/"/g, '\\"') + '"]')
           : null
         const row = anchor ? anchor.closest('.qp-msg') : null
-        if (row) row.classList.add('is-hit')
-        if (anchor) {
-          const rect = anchor.getBoundingClientRect()
+        const nq = normQuote(pane.quote)
+        let quoteRow = null
+        if (nq.length >= 4) {
+          for (const bubble of box.querySelectorAll('.qp-bubble')) {
+            if (normQuote(bubble.textContent).indexOf(nq) >= 0) {
+              quoteRow = bubble.closest('.qp-msg')
+              break
+            }
+          }
+        }
+        const target = quoteRow || row
+        if (target) target.classList.add('is-hit')
+        if (target) {
+          const rect = target.getBoundingClientRect()
           const frame = box.getBoundingClientRect()
           box.scrollTop = Math.max(0, box.scrollTop + (rect.top - frame.top)
             - (box.clientHeight - rect.height) / 2)
@@ -2161,21 +2222,18 @@
     renderQuotePane()
   }
 
-  /** 引文头 + 会话头（谁、在哪个会话、几点发的——直接回答「是谁在哪发的」）。
-   *  记录卡直开（无 quote）时只渲染会话头/引文，不强行画空紫框。 */
+  /** 会话头（谁、在哪个会话、几点发的——直接回答「是谁在哪发的」）。
+   *  引文不再在小窗里重复成紫框（用户反馈）：点的是哪句话，会话里高亮的
+   *  那条就是——同一信息出现两遍只会挤占对话空间。 */
   function quoteHeadHtml(pane) {
     const loc = pane.locate
-    const quoteHtml = pane.quote.length > 0
-      ? '<div class="qp-quote"><p class="qp-quote-text">「' + esc(pane.quote.slice(0, 200)) + '」</p>'
-        + (pane.note ? '<p class="qp-quote-note">— ' + esc(pane.note.slice(0, 120)) + '</p>' : '') + '</div>'
-      : ''
     const convHtml = loc && loc.chat === true
       ? '<div class="qp-conv"><b>' + esc(String(loc.label || loc.peer_account || '')) + '</b>'
         + '<span>' + (loc.kind === 'group' ? '群聊' : '私聊')
         + (loc.app_name ? ' · ' + esc(String(loc.app_name)) : '')
         + ' · 共 ' + Number(loc.msg_count || 0).toLocaleString() + ' 条</span></div>'
       : ''
-    return quoteHtml + convHtml
+    return convHtml
   }
 
   /** 一条消息气泡（browse 页 bubbleHtml 的瘦身版：sender/time/body/方向/撤回）。 */

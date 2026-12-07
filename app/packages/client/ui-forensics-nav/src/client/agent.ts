@@ -293,6 +293,119 @@ export function renameCaseConversation(
 }
 
 /**
+ * Drop one conversation from the case's local list and its session mapping.
+ *
+ * The list is the panel's only source of rows, so removing the entry is what
+ * makes a deleted thread disappear; the mapping keys are cleared too, or the
+ * next open would resurrect the archived Session (the primary `case:{id}` key
+ * is only cleared when it points at this exact session — another thread in the
+ * same case must keep its mapping).
+ * @param caseId - case the conversation belongs to.
+ * @param sessionId - conversation being deleted.
+ */
+export function forgetCaseConversation(caseId: string | undefined, sessionId: string): void {
+  // 列表是「每案件一份」的存储，案件未知时没有可清的行——直接返回。
+  if (caseId === undefined || caseId.length === 0) return
+  const entries = readCaseConversations(caseId)
+  const kept = entries.filter(item => item.sessionId !== sessionId)
+  if (kept.length !== entries.length) writeCaseConversations(caseId, kept)
+  const primaryKey = sessionKeyOf({ caseId, taskIds: [] })
+  if (recall(primaryKey) === sessionId) {
+    try { localStorage.removeItem(primaryKey) } catch { /* private mode */ }
+  }
+  try { localStorage.removeItem(newConversationKey(caseId, sessionId)) } catch { /* private mode */ }
+}
+
+/**
+ * localStorage key: the blank draft Session a case's 「新建会话」 is sitting in.
+ *
+ * 空会话**不进**案件对话列表：列表行只登记「真的发过消息」的对话，点一下
+ * 新建就退出不会留下空壳。这条映射只用来事后认领——宿主把这条会话从
+ * blank 翻成有正文时，面板拿它补登记（见 `pendingCaseDraft`）。
+ */
+const CASE_DRAFT_KEY = 'bcp:agentSession:draft:'
+
+/**
+ * The blank draft Session a case is currently sitting in, if any.
+ * @param caseId - case whose draft to look up; absent = the shared bench.
+ * @returns the remembered session id, without any existence check.
+ */
+export function pendingCaseDraft(caseId: string | undefined): string | undefined {
+  return recall(CASE_DRAFT_KEY + (caseId ?? ''))
+}
+
+/**
+ * Forget a case's draft pointer once it has been claimed (or abandoned).
+ * @param caseId - case to clear; absent = the shared bench.
+ */
+export function clearCaseDraft(caseId: string | undefined): void {
+  try { localStorage.removeItem(CASE_DRAFT_KEY + (caseId ?? '')) } catch { /* private mode */ }
+}
+
+/**
+ * Rename one conversation: the Host projection first, the local list after.
+ *
+ * The panel prefers the Host title when it exists, so a local-only rename
+ * would be invisible on any thread that already has a projection. The local
+ * entry is still updated — it is the fallback for a thread whose projection
+ * has not arrived yet.
+ * @param ctx - browser plugin context.
+ * @param caseId - case the conversation belongs to.
+ * @param sessionId - conversation to retitle.
+ * @param title - the new title; blank input is rejected by the caller.
+ * @returns whether the Host accepted the rename (false = local title only).
+ */
+export async function renameCaseThread(
+  ctx: Context, caseId: string | undefined, sessionId: string, title: string,
+): Promise<boolean> {
+  renameCaseConversation(caseId, sessionId, title)
+  try {
+    await ctx.sessions.using(sessionId as SessionId, { source: 'forensicsAgent' }, async (reference) => {
+      await reference.ready
+      await reference.binding.session.rename(title)
+    })
+    return true
+  } catch {
+    // 宿主拒绝（会话已归档/不存在）时本地列表仍是新名，刷新后回退旧名。
+    return false
+  }
+}
+
+/**
+ * Delete one conversation: archive it on the Host, then forget it locally.
+ *
+ * Archive is this Host's delete primitive — it removes the thread from every
+ * session surface and `stopActivity` lets a running analysis be stopped
+ * instead of refusing the request. A Host refusal (already archived, unknown
+ * id) must not trap a dead row in the panel, so the local cleanup runs either
+ * way.
+ * @param ctx - browser plugin context.
+ * @param caseId - case the conversation belongs to.
+ * @param sessionId - conversation to delete.
+ */
+export async function deleteCaseThread(
+  ctx: Context, caseId: string | undefined, sessionId: string,
+): Promise<void> {
+  // 本地先摘：面板的行只来自这份列表，等 Host 归档 RPC 回来再摘会让被删的
+  // 行继续留在屏幕上（用户看到「删了没反应，切换/刷新才消失」）。
+  forgetCaseConversation(caseId, sessionId)
+  const workspaces = ctx.get('workspaces') as IWorkspaces | undefined
+  try {
+    // 走 ui-workspace 的归档（而不是底层 controller）：它会顺手把主视图从
+    // 被删的会话上撤下来。否则删掉的正是当前这条、又没有别的对话可切时，
+    // 中列会停在一个已归档会话上（正文取不到，输入框还在）。
+    const navigation = ctx.uiWorkspace
+    if (navigation !== undefined && typeof navigation.archiveSession === 'function') {
+      await navigation.archiveSession(sessionId as SessionId, { stopActivity: true })
+    } else {
+      await workspaces?.archiveSession(sessionId as SessionId, { stopActivity: true })
+    }
+  } catch {
+    // 未知/已归档：本地已经摘掉，不会留死行；磁盘上的归档失败不影响面板。
+  }
+}
+
+/**
  * Every conversation a case owns, oldest first, for the panel's list block.
  * @param caseId - case to list; absent = none.
  * @returns the remembered entries, filtered to sessions still alive when
@@ -1106,6 +1219,11 @@ export async function startConversationRun(
  *        restores its own panel here, in the same tick: two store updates
  *        inside one task render as a single frame, and no intermediate
  *        host-hero flash appears.
+ * @param firstMessage - the investigator's opening turn, when creation is
+ *        triggered by a send rather than a click. The panel keeps the message
+ *        as a local draft until now, so an abandoned 「新建会话」 leaves no
+ *        empty Session behind; the text is queued after the evidence binding
+ *        settles so the tools already see the case's packages.
  * @returns whether the conversation was created and opened; a false answer
  *          means the caller should surface a plain error toast.
  */
@@ -1114,6 +1232,7 @@ export async function createCaseConversation(
   caseId: string | undefined,
   title: string,
   onOpened?: (() => void) | undefined,
+  firstMessage?: string | undefined,
 ): Promise<boolean> {
   const { sessions } = ctx
   const workspaceId = await ensureCaseWorkspace(ctx, caseId)
@@ -1130,7 +1249,11 @@ export async function createCaseConversation(
   remember(newConversationKey(caseId ?? '', sessionId), sessionId)
   registerCaseConversation(caseId, sessionId, title)
   noteAnalysisCase(caseId)
-  void bindCaseScopeIfUnbound(ctx, sessionId, caseId)
+  // 首个回合要看见本案检材：绑定等待完成再下发，别让工具在空范围上跑。
+  const opening = firstMessage?.trim() ?? ''
+  await bindCaseScopeIfUnbound(ctx, sessionId, caseId)
+  // 先开会话再投递：promptConversation 走 reference.ready，未进入主视图的
+  // 会话不保证 ready，先投递会把草稿位卡在「创建中…」。
   try {
     ctx.uiWorkspace.openSession(sessionId)
   } catch {
@@ -1141,5 +1264,72 @@ export async function createCaseConversation(
   // restore must come last for React's batching to render the panel, not the
   // cleared state.
   onOpened?.()
+  if (opening.length > 0) await promptConversation(ctx, sessionId, opening)
   return true
+}
+
+/**
+ * Open a blank draft Session for 「＋ 新建会话」 — no custom composer, the
+ * Host's own hero does the talking.
+ *
+ * The panel used to draw a private draft pane, which put a second composer
+ * under the native one (the exact redundancy the investigator flagged). The
+ * native route is also the only one that keeps the real input box: model
+ * picker, command/@ triggers, attachments, stop button and the workspace chip
+ * all come from the Host. A blank Session renders the Host hero
+ * （「探索未至之境」）on its own, so "click new → type in the hero → first
+ * message materialises the conversation" needs no UI from this plugin at all.
+ *
+ * Two details make that safe:
+ * - the blank Session is created **inside the case Workspace** (and the Host
+ *   reuses an existing blank one there), so the hero's workspace chip already
+ *   points at the case and the first turn lands in the right 工作区;
+ * - the evidence scope is bound **now**, not on submit: the first message goes
+ *   through the Host composer, which this plugin never sees, so binding at
+ *   click time is the only moment that still precedes the first turn.
+ *
+ * The Session is deliberately **not** registered in the case conversation
+ * list: abandonment leaves neither a list row nor a visible empty thread, and
+ * the panel claims it later, when the Host reports it non-blank.
+ * @param ctx - browser plugin context.
+ * @param caseId - case to open the draft in; absent = the shared workbench.
+ * @param onOpened - same contract as {@link createCaseConversation}.
+ * @returns the blank Session id, or undefined when the Host refused.
+ */
+export async function startCaseDraft(
+  ctx: Context,
+  caseId: string | undefined,
+  onOpened?: (() => void) | undefined,
+): Promise<SessionId | undefined> {
+  const workspaceId = await ensureCaseWorkspace(ctx, caseId)
+  let sessionId: SessionId | undefined
+  if (workspaceId !== undefined) {
+    try {
+      // 复用该工作区里已有的空白会话：连点几次「新建」只会有同一个草稿位，
+      // 不会在磁盘上堆一串空壳（宿主 createInWorkspace 的语义）。
+      sessionId = await ctx.uiWorkspace.connectWorkspace(workspaceId)
+    } catch {
+      sessionId = undefined
+    }
+  }
+  if (sessionId === undefined) {
+    try {
+      sessionId = await ctx.sessions.create({})
+    } catch {
+      return undefined
+    }
+  }
+  noteAnalysisCase(caseId)
+  remember(CASE_DRAFT_KEY + (caseId ?? ''), sessionId)
+  // 首条消息由宿主输入框直接发出，插件拦不到提交那一刻——范围只能在这里绑。
+  await bindCaseScopeIfUnbound(ctx, sessionId, caseId)
+  try {
+    ctx.uiWorkspace.openSession(sessionId)
+  } catch {
+    return undefined
+  }
+  // 与 createCaseConversation 同理由：openSession 的 reveal 语义以
+  // selectPanel(null) 收尾，恢复面板必须是同一 tick 的最后一步。
+  onOpened?.()
+  return sessionId
 }

@@ -99,7 +99,7 @@ import type {
   ClueStatus, EvidenceGroupBy, EvidenceStatsResult, EvidenceStatsSpec,
   ExportReportRequest, ExportReportResult, ModuleSummary,
   MediaDescribeResult, MediaDescribeJob, MediaDescribeState, MediaTranscribeState, ChatSummary,
-  PrepareRequest, PrepareResult,
+  PrepareRequest, PrepareResult, PriorWorkMedia,
   RecordDetail, RecordPage, ReportFile, SavedClue,
   SearchRequest, SearchResult, SessionScope, TaskSummary, DiskSnapshot,
 } from './types.ts'
@@ -216,6 +216,8 @@ export interface EvidenceCenterSource {
     limit?: number,
     offset?: number,
     query?: string,
+    /** 只看挂不到任何会话的聊天行：应用码，或 '*' 表示不限应用；空=不过滤。 */
+    orphan?: string,
   ): Promise<RecordPage>
   locate(taskId: string, recordId: string): Promise<RecordDetail>
   /** Batch record summaries (time/module/excerpt) for the evidence column. */
@@ -241,6 +243,8 @@ export interface EvidenceCenterSource {
   chatLocate(taskId: string, recordId: string): Promise<ChatLocate>
   /** Extract one lazily-indexed media file (video) from the package on demand. */
   materializeMedia(taskId: string, rel: string): Promise<boolean>
+  /** Read-only media availability snapshot: referenced / materialized / missing. */
+  mediaCoverage(taskId: string): Promise<PriorWorkMedia>
   /** Start / poll / cancel local voice transcription for one package. */
   transcribeMedia(
     taskId: string, action: 'start' | 'status' | 'cancel', limit?: number,
@@ -287,6 +291,7 @@ const STATUS_BY_CODE: Record<BcpErrorCode, number> = {
   task_not_found: 404,
   case_not_found: 404,
   record_not_found: 404,
+  media_unavailable: 404,
   clue_not_found: 404,
   job_not_found: 404,
   forbidden: 403,
@@ -1734,6 +1739,28 @@ async function handleApi(
   // 语音转写：GET 读进度（页面轮询），POST 启动/取消。
   // 转写本身是引擎侧的后台线程，这里只做鉴权 + 转发：一批上千条要跑几分钟，
   // 任何同步实现都会撞上请求超时。
+  // 媒体可用性快照：数据浏览器用它把「引用 / 落地 / 缺失 / 已识别」并排显示，
+  // 且它只读，不触发识别，可以每次进检材时放心拉一次。
+  if (endpoint === 'mediaCoverage') {
+    if (req.method !== 'GET') {
+      sendMethodNotAllowed(res, 'GET')
+      return
+    }
+    const taskId = textParam(params, 'task')
+    if (taskId.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: 'task is required' } })
+      return
+    }
+    try {
+      await assertTaskVisible(source, user, taskId)
+      sendJson(res, 200, await source.mediaCoverage(taskId))
+    } catch (error: unknown) {
+      const bcp = asBcpError(error)
+      sendJson(res, STATUS_BY_CODE[bcp.code], { error: bcp })
+    }
+    return
+  }
+
   if (endpoint === 'transcribe') {
     if (req.method === 'POST') {
       const body = await readJsonObject(req, res)
@@ -2493,6 +2520,7 @@ async function handleApi(
         const limit = numberParam(params, 'limit')
         const offset = numberParam(params, 'offset')
         const q = textParam(params, 'q')
+        const orphan = textParam(params, 'orphan')
         sendJson(res, 200, await source.browse(
           taskId,
           textParam(params, 'module'),
@@ -2500,6 +2528,7 @@ async function handleApi(
           limit,
           offset,
           q.length === 0 ? undefined : q,
+          orphan.length === 0 ? undefined : orphan,
         ))
         return
       }

@@ -643,6 +643,46 @@
   letter-spacing: .2px;
 }
 
+/* 「另有 N 条未归属」：挂不到任何会话的聊天行。琥珀色只表示「有一格你看不到」，
+ * 不是风险等级；可点击跳到原始模块记录表。 */
+.db-tag.gap {
+  max-width: none;
+  border-color: #f3cf9f;
+  background: #fff4e6;
+  color: #b45309;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+
+.db-tag.gap:hover,
+.db-tag.gap:focus-visible {
+  background: #ffe9d1;
+  border-color: #e8ae62;
+  outline: none;
+}
+
+/* 筛选生效态（记录表头部「只看未归属会话的消息」）：实心琥珀，一眼看出表被筛过。 */
+.db-tag.gap.on {
+  background: #b45309;
+  border-color: #b45309;
+  color: #fff;
+}
+
+.db-tag.gap.on:hover,
+.db-tag.gap.on:focus-visible {
+  background: #9a4708;
+  border-color: #9a4708;
+}
+
+.db-tag.gap.on .x {
+  margin-left: 7px;
+  font-size: 14px;
+  line-height: 1;
+  font-style: normal;
+  opacity: .8;
+}
+
 .db-tools {
   margin-left: auto;
   display: flex;
@@ -1859,6 +1899,32 @@
   white-space: nowrap;
 }
 
+/* 标题不是采集到的昵称/群名：资料表补的略淡，只能写账号的再淡并保持等宽，
+   一眼看出「这不是真名」，免得把「对方账号 3402…」当成对方叫这个。 */
+.db-convrow.fb-profile .db-conv-name {
+  color: #64748b;
+}
+
+.db-convrow.fb-account .db-conv-name {
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace;
+  font-size: 12px;
+}
+
+/* 同一分类下有多个模块时，会话行上的模块名小标（私聊 / 私信） */
+.db-modtag {
+  flex: none;
+  margin-right: 6px;
+  padding: 0 5px;
+  height: 16px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  color: #64748b;
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
 .db-risk {
   flex: none;
   min-width: 16px;
@@ -2341,6 +2407,22 @@
 .db-sysline.gone {
   text-decoration: line-through;
   opacity: .75;
+}
+
+/* 后端按方向码判定的系统提示：与正文正则识别的提示同款，但前面带一个小圆点，
+   并保留可点开原文字段的入口（data-record 与普通气泡一致）。 */
+.db-sysline.notice {
+  cursor: pointer;
+}
+
+.db-sysline.notice:hover {
+  color: #64748b;
+}
+
+.db-sysline.notice::before {
+  content: "·";
+  margin-right: 6px;
+  color: #cbd5e1;
 }
 
 /* ── 定位原文：从线索库/引用证据跳进来的那条消息 ─────────────────────── */

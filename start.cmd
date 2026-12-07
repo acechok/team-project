@@ -108,6 +108,11 @@ rem ---- environment ------------------------------------------------------
 rem Bundled runtimes first on PATH; isolated DSH_HOME inside the package.
 set "PATH=%ROOT%runtime\node;%ROOT%runtime\python;%PATH%"
 set "DSH_HOME=%ROOT%dsh-home"
+rem Default dsh sandbox to danger-full-access: uploaded pdf/docx attachments
+rem live under DSH_HOME (outside the case workspace); workspace-write makes the
+rem AI hit a per-call approval popup on every read. danger-full-access drops the
+rem popup (approval policy flips to 'never'). Overridable in config.cmd or env.
+if not defined DSH_PERMISSION_MODE set "DSH_PERMISSION_MODE=danger-full-access"
 if defined LLM_API_KEY set "DEEPSEEK_API_KEY=%LLM_API_KEY%"
 
 rem ---- optional trusted hosts -------------------------------------------

@@ -17,8 +17,8 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { ForensicsBrandMark, ForensicsBrandName } from './Brand.tsx'
 import {
-  agentSessionFor, createCaseConversation, notifyScopeChange, openAgentSession,
-  rememberedAgentSession, sessionKeyOf, startConversationRun,
+  agentSessionFor, deleteCaseThread, notifyScopeChange, openAgentSession,
+  rememberedAgentSession, renameCaseThread, sessionKeyOf, startCaseDraft, startConversationRun,
 } from './agent.ts'
 import {
   asOpenAnalysis,
@@ -1163,17 +1163,19 @@ export function apply(ctx: ClientContext): void {
         // No data panel in this composition; the jump is dropped.
       }
     }
-    // 「新建对话」：同案工作区里开一条全新上下文的研判对话（需求二）。检材
-    // 绑定/线索库/报告仍是案件级共享；默认研判入口的主会话不受影响。
+    // 「新建对话」：同案工作区里开一个空白草稿会话（需求二）。检材绑定/
+    // 线索库/报告仍是案件级共享；默认研判入口的主会话不受影响。
     // caseId 由面板显式传入（面板的 caseHint 与其列表同源）：这里若改读
     // getAnalysisCaseId()，深链/刷新恢复的时序洞里会与面板列表分叉——
     // 列表显示案件 A 的对话、新建的对话却落到案件 B（或 undefined 被禁用）。
-    const handleCreateConversation = (caseId: string | undefined): void => {
-      const stamp = new Date()
-      const hh = String(stamp.getHours()).padStart(2, '0')
-      const mm = String(stamp.getMinutes()).padStart(2, '0')
-      const title = `对话 ${stamp.getMonth() + 1}/${stamp.getDate()} ${hh}:${mm}`
-      void createCaseConversation(ctx, caseId, title, () => {
+    // 界面形态交给宿主：空白会话自己渲染 hero（「探索未至之境」）和原生输入
+    // 框，插件不再自绘草稿面板——原来那层会让中列出现两个输入框。
+    // 惰性登记：草稿会话**不进**案件对话列表，宿主报告它非 blank 后由面板补登记，
+    // 点了新建又退出不会在列表/磁盘上留空壳。
+    const handleCreateConversation = async (
+      caseId: string | undefined,
+    ): Promise<string | undefined> => {
+      const sessionId = await startCaseDraft(ctx, caseId, () => {
         // 同 tick 恢复 AI 分析面板：openSession 的 reveal 语义会清掉激活面板，
         // 不恢复的话用户被甩到宿主默认 hero 整页（新建对话跳出三栏即此因）。
         // 与 openAgent 的 onSessionOpened 同一模式。
@@ -1182,9 +1184,9 @@ export function apply(ctx: ClientContext): void {
         } catch {
           // Panel registration raced the open; the effect above heals it.
         }
-      }).then(created => {
-        if (!created) console.warn('[forensics-nav] create conversation failed (workspace/session unavailable)')
       })
+      if (sessionId === undefined) console.warn('[forensics-nav] create draft conversation failed (workspace/session unavailable)')
+      return sessionId as string | undefined
     }
     // 会话列表项点击：把该对话切进主视图（复用宿主的 openSession 语义）。
     const handleSwitchConversation = (sessionId: string): void => {
@@ -1197,6 +1199,19 @@ export function apply(ctx: ClientContext): void {
       } catch (error) {
         console.warn('[forensics-nav] switch conversation failed:', String(error).slice(0, 160))
       }
+    }
+    // 会话重命名：先写宿主投影（面板优先显示它），再落本地列表。宿主拒绝时
+    // 本地仍是新名字，刷新后回退——不弹错，重命名本身不该打断研判。
+    const handleRenameConversation = (caseId: string, sessionId: string, title: string): void => {
+      void renameCaseThread(ctx, caseId, sessionId, title).then(ok => {
+        if (!ok) console.warn('[forensics-nav] rename conversation not applied by host:', sessionId.slice(0, 8))
+      })
+    }
+    // 会话删除：宿主侧走归档（会停止运行中的回合），本地列表同步摘除。
+    const handleDeleteConversation = (caseId: string, sessionId: string): void => {
+      void deleteCaseThread(ctx, caseId, sessionId).catch(error => {
+        console.warn('[forensics-nav] delete conversation failed:', String(error).slice(0, 160))
+      })
     }
     let panel: () => void
     let conversation: () => void
@@ -1216,6 +1231,8 @@ export function apply(ctx: ClientContext): void {
           onOpenRecord: handleOpenRecord,
           onCreateConversation: handleCreateConversation,
           onSwitchConversation: handleSwitchConversation,
+          onRenameConversation: handleRenameConversation,
+          onDeleteConversation: handleDeleteConversation,
         }),
       }))
       // `conversation.header` 已由 ui-conversation 声明并注册；重复声明会让

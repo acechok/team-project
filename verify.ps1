@@ -47,6 +47,7 @@ else { Add-Check 'vitest forensics-tool' 'FAIL' $tail }
 $pyFiles = @(
   'packages\bcp\bcp-data-service\assets\bridge\bcp_bridge.py',
   'packages\bcp\bcp-data-service\assets\engine\engine\storage.py',
+  'packages\bcp\bcp-data-service\assets\engine\engine\chat_schema.py',
   'packages\bcp\bcp-data-service\assets\engine\engine\agent_query.py',
   'packages\bcp\bcp-data-service\assets\engine\engine\llm_client.py',
   'packages\bcp\bcp-data-service\assets\engine\engine\event_engine.py',

@@ -47,10 +47,18 @@ const QUERY_CLUES_DESCRIPTION =
 const PRIOR_WORK_DESCRIPTION =
   'Situation card of the clue library BEFORE you start analyzing: quality-grade totals, already-analyzed '
   + 'A/B subject clusters (with representative clue ids), saved event chains, and the module coverage map '
-  + '(which record modules carry ZERO clues). Call this FIRST when opening a case: clusters listed here are '
-  + 'already analyzed - do not re-file them, extend them only if you find something NEW and say so in the '
-  + 'evidence text; blank modules are untouched ground worth a look. The card is small; it never replaces '
-  + 'bcp_query_clues when you need the full text of a specific clue.'
+  + '(which record modules carry ZERO clues), and both media identification progress and file availability. '
+  + 'Call this FIRST when opening a case: clusters listed here are already analyzed - do not re-file them, '
+  + 'extend them only if you find something NEW and say so in the evidence text; blank modules are untouched '
+  + 'ground worth a look. In the media section, availability counts REFERENCED media (denominator) while '
+  + 'image/video/voice count identified MATERIALIZED files: referenced>0 with 0 materialized means attachments '
+  + 'were not shipped with the package - say "资源未随检材提供", never "没有该媒体". The chat section '
+  + 'counts instant-message rows per App: in_conversations is what conversation views can open, while '
+  + 'not_in_conversations are rows whose 对方账号/群ID was never recorded (mostly deleted-recovered '
+  + 'messages and system notices) - bcp_query returns them, no conversation view does, so never assign '
+  + 'such a row to a person or a chat and never conclude "该会话里没有这条消息" from a conversation '
+  + 'view alone. The card is small; '
+  + 'it never replaces bcp_query_clues when you need the full text of a specific clue.'
 
 const SAVE_CLUE_DESCRIPTION =
   'File one clue into the clue library as a prosecutable event statement: WHO did WHAT violating WHAT, '
@@ -64,8 +72,11 @@ const SAVE_CLUE_DESCRIPTION =
   + 'the tool normalizes anything else and your original wording is kept inside the evidence text, so never '
   + 'write a sentence as the type and never default to 「其他」 when any behavioral label fits. '
   + 'ELEMENTS: who/what/violation are REQUIRED - a statement missing any of them is rejected at the door. '
-  + 'when/where/with_whom/how are optional but each one makes the clue more valuable: look them up in the '
+  + 'when/where/how are optional but each one makes the clue more valuable: look them up in the '
   + 'evidence and fill in as many as you can - never invent content just to fill a slot. '
+  + 'with_whom is REQUIRED whenever the cited evidence involves a second person, account or group: it is the '
+  + 'only source of relationship-graph edges, so a two-party event filed with it empty leaves the two subjects '
+  + 'unconnected on the graph. Separate multiple counterparts with 「、」 or 「；」. '
   + 'The reply may carry missing_elements (what the filed clue still lacks) and the clue may carry claim_type '
   + '(FACT = anchored to records; INFERENCE = model inference, never treat it as established). Deep-dive '
   + 'discipline: when a library clue shows missing_elements, query the archives for exactly those elements '
@@ -195,14 +206,16 @@ const NETWORK_MINING_DESCRIPTION =
   + 'keyword-driven passes never named. Output is deterministic statistics - cite the labels, not record ids.'
 
 const MEDIA_LOOK_DESCRIPTION =
-  'Look at ONE picture or video that the text evidence points to but that has no description yet, and get '
-  + 'its content as text. Pass the in-package path you saw in a message body (path, preferred) or the '
-  + 'record id the media hangs on (record_id). A media that was already identified offline answers '
-  + 'instantly from its stored description (cached) - prefer bcp_query and the media overview block for '
-  + 'those, they cost nothing. A NOT-yet-identified media costs one fresh vision call, and a session may '
-  + 'only afford 8 fresh looks - spend them on media that actually matters to a finding '
-  + '(e.g. a screenshot right next to a transfer message), never on bulk inspection or curiosity. '
-  + 'The reply text is what the media shows/says; cite the record it belongs to via bcp_save_clue as usual.'
+  'Look at ONE picture, voice clip or video that the text evidence points to, and get its content as text. '
+  + 'Pass the in-package path you saw in a message body (path, preferred) or the record id the media hangs '
+  + 'on (record_id). Already-identified media answers instantly from its stored description (cached); '
+  + 'bcp_prior_work reports how many referenced media actually ship with the package. A NOT-yet-identified '
+  + 'media costs one fresh recognition call (vision for image/video, ASR for voice), and a session may only '
+  + 'afford 8 fresh looks - spend them on media that matters to a finding (e.g. a screenshot next to a '
+  + 'transfer message), never on bulk inspection or curiosity. The reply carries kind (image|voice|video) '
+  + 'and status. If the tool returns media_unavailable, the package references the file but did not ship it: '
+  + 'say "资源未随检材提供，无法核验", NEVER "没有这张图/这段录音". Machine-recognized text is an '
+  + 'inferred description, not the original evidence text - label it as such when saving a clue.'
 
 /**
  * 每会话「现场识别」预算：付费回看（未描述过的媒体）每会话限 8 次。缓存命中
@@ -368,6 +381,8 @@ const ERROR_HINTS: Record<BcpError['code'], string> = {
   task_not_found: '',        // resolveTaskId 已给出完整可执行指引，不再追加
   case_not_found: '先调 bcp_cases 列出案件，引用返回的 case_id，不要凭记忆拼 id。',
   record_not_found: '确认 task_id 与记录 id 后用 bcp_query 重查；跨检材记录要用对应检材的 task。',
+  media_unavailable: '媒体未随检材提供：这是文件缺失，不是内容不存在。报告里写「资源未随检材提供，无法核验」，'
+    + '不要写「没有这张图/这段录音」；换用其他证据或请用户补齐附件。',
   clue_not_found: '线索 id 可能已被收尾重写：用 bcp_query_clues 重新取当前 id，别复用旧结果里的 id。',
   job_not_found: '该研判任务已结束或被清理：线索已落库的不受影响，用 bcp_query_clues 查看线索库。',
   forbidden: '该检材/案件不在你的权限范围：列出自己的案件换一个 task_id，或请管理员把检材分配给你；不要重试同一 id。',
@@ -634,7 +649,12 @@ function registerBcpTools(ctx: Context): void {
       who: {
         type: 'string',
         required: true,
-        description: '行为主体：谁干了这件事。含身份注记（如 韦石涛（17 岁机主）/ 微信号 ttyy928L）。主体不明时写「未知主体（本机号码 …）」。REQUIRED.',
+        description: '行为主体：谁干了这件事——只写一个主体，用主名。'
+          + '身份注记放在括号里紧跟名字（如 韦石涛（17 岁机主）/ 韦石涛（微信号 ttyy928L））：'
+          + '括号内是跨线索把同一人归并成同一个节点的依据，不要为了“干净”删掉它。'
+          + '多人共同实施时这里写主名或「甲等 3 人」，其余参与者逐个写进 with_whom；'
+          + '绝不要用「与」「及」「、」在这里串第二个人——写成「甲与乙」会让图谱把两个人画成一个点。'
+          + '主体不明时写「未知主体（本机号码 …）」。REQUIRED.',
       },
       what: {
         type: 'string',
@@ -660,7 +680,11 @@ function registerBcpTools(ctx: Context): void {
       },
       with_whom: {
         type: 'string',
-        description: '与谁：对方主体（对手账号 / 同伙 / 涉事群组），optional but valuable.',
+        description: '与谁：本条线索里与 who 相对的另一方（被打的人 / 对手账号 / 同伙 / 涉事群组）。'
+          + '只要 who 之外还有一个具体的人、账号或群，就必须填这里——它是关系图谱上那条线的唯一来源，'
+          + '空着等于告诉图谱「这件事只有一个人」。多个人用「、」或「；」分隔'
+          + '（如「梦泪（mlcmlc110623cs）、小歪」），这两个分隔符就是图谱拆人名的依据。'
+          + '只写本条证据里出现的主体：不补背景关系，不把机主自己写进来。',
       },
       how: {
         type: 'string',
