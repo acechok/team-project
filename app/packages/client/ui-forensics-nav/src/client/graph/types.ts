@@ -22,6 +22,10 @@ export interface GraphEdge {
   a: string
   b: string
   type: string
+  /** 证据档：contact=有聊天记录佐证，co-occur=同一段叙述里被一起提到，inference=模型推演。 */
+  tier: 'contact' | 'co-occur' | 'inference'
+  /** contact 边的会话通道：private=私聊直接对话，group=同处一个群。 */
+  channels: string[]
   weight: number
   clue_ids: number[]
   tasks: string[]
@@ -50,6 +54,10 @@ export interface GraphData {
   same_name_hints: { label: string, tasks: string[] }[]
   merged_anchors: number
   total_clues: number
+  /** 三档边各多少条：面板顶部据此说明"这批线索有多少是记录撑起来的"。 */
+  tiers?: { contact: number, 'co-occur': number, inference: number }
+  /** 被拦下的非人串（「取证检材」这类），供核对是否误伤。 */
+  dropped_subjects?: string[]
   kinds: { key: string, edges: number }[]
 }
 

@@ -305,7 +305,12 @@ export function GraphCanvas(props: GraphCanvasProps): ReactNode {
           )
           const mx = (start.x + end.x) / 2 - (end.y - start.y) * bend
           const my = (start.y + end.y) / 2 + (end.x - start.x) * bend
-          const dash = edge.type === 'transfer' ? DASH.solid : kind.dash
+          // 线型先表达证据档，再退回关系维度：推断边一律点线（且压暗），接触边
+          // 一律实线，其余仍按维度。颜色只表达维度，档位靠线型——灰度打印和
+          // 红绿色盲场景下颜色本来就靠不住。
+          const dash = edge.tier === 'inference'
+            ? DASH.dot
+            : (edge.tier === 'contact' || edge.type === 'transfer' ? DASH.solid : kind.dash)
           const baseWidth = strokeWidthOf(edge.weight)
           const width = (onPath ? Math.max(baseWidth, 2.4) : baseWidth) / Math.max(0.5, view.k)
           const path = `M ${start.x} ${start.y} Q ${mx} ${my} ${end.x} ${end.y}`
@@ -327,7 +332,7 @@ export function GraphCanvas(props: GraphCanvasProps): ReactNode {
               data-edge={edgeKey}
               data-edge-kind={primary}
               data-path={onPath ? '1' : undefined}
-              style={{ opacity: dim ? 0.1 : 1, transition }}
+              style={{ opacity: dim ? 0.1 : (edge.tier === 'inference' ? 0.55 : 1), transition }}
             >
               {/* 透明命中带：线太细点不中，靠 14px 宽的透明路径接管指针 */}
               <path

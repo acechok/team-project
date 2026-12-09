@@ -250,7 +250,10 @@ export function GraphPanel({ sessionId }: GraphPanelProps): ReactNode {
 
   const displayEdges = useMemo(() => {
     if (!strongOnly) return visibleEdges
-    return visibleEdges.filter(edge => edge.type === 'transfer' || edge.weight >= 2)
+    // 强关系：有转账行为，或有一条会话记录撑着（接触）。推断边一律不算强关系
+    // ——"只看强关系"是给办案人缩小范围用的，把推演塞进来等于让他误判。
+    return visibleEdges.filter(edge =>
+      edge.type === 'transfer' || edge.tier === 'contact' || edge.weight >= 2)
   }, [visibleEdges, strongOnly])
   const collapsedEdges = visibleEdges.length - displayEdges.length
 
