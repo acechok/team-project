@@ -60,9 +60,38 @@ const KNOWLEDGE_ENTRY_CAP = 300
 /** Whole-section cap: the knowledge base must stay a reference, not a novel. */
 const KNOWLEDGE_SECTION_CAP = 6_000
 
+/**
+ * What actually reached the model's system prompt.
+ *
+ * 知识库的两层上限（单条 300 字 / 整段 6000 字）是必要的——它们把提示词长度
+ * 和推理成本钉死，但**截断必须是可见的**：UI 允许存 200 条，实测一个 1828 字
+ * 的条目只进去 311 字、30 条只进去 20 条，编辑端完全看不出来哪条没生效。
+ * 这个报告跟着 `/bcp/api/experts/detail` 一起返回，前端据此把条目标成
+ * 「未注入 / 已截断」。
+ */
+export interface KnowledgeInjectionReport {
+  /** 存的条目总数。 */
+  total: number
+  /** 真正进入提示词的条数。 */
+  entries: number
+  /** 真正进入提示词的字符数（含标题/标签，与按段预算同口径）。 */
+  chars: number
+  /** 一个字都没进入提示词的条目 id（被整段预算挤掉）。 */
+  truncated: string[]
+  /** 进入了但正文被 300 字上限截短的条目 id。 */
+  clipped: string[]
+  /** 该专家的整段预算（字符）与单条预算，便于 UI 显示「上限」原因。 */
+  sectionCap: number
+  entryCap: number
+}
+
 /** Render the distilled knowledge entries grouped by type (empty when none). */
-function renderKnowledgeBase(entries: KnowledgeEntry[] | undefined): string {
-  if (entries === undefined || entries.length === 0) return ''
+function renderKnowledgeBase(entries: KnowledgeEntry[] | undefined): { text: string, report: KnowledgeInjectionReport } {
+  const empty: KnowledgeInjectionReport = {
+    total: entries?.length ?? 0, entries: 0, chars: 0, truncated: [], clipped: [],
+    sectionCap: KNOWLEDGE_SECTION_CAP, entryCap: KNOWLEDGE_ENTRY_CAP,
+  }
+  if (entries === undefined || entries.length === 0) return { text: '', report: empty }
   const groups = new Map<KnowledgeEntryType, KnowledgeEntry[]>()
   for (const entry of entries) {
     const list = groups.get(entry.type) ?? []
@@ -71,25 +100,54 @@ function renderKnowledgeBase(entries: KnowledgeEntry[] | undefined): string {
   }
   const lines: string[] = []
   let budget = KNOWLEDGE_SECTION_CAP
+  let injected = 0
+  let injectedChars = 0
+  const truncated: string[] = []
+  const clipped: string[] = []
   for (const type of KNOWLEDGE_TYPE_ORDER) {
     const list = groups.get(type)
     if (list === undefined) continue
     lines.push(`【${KNOWLEDGE_TYPE_LABELS[type]}】`)
+    let omitted = 0
     for (const entry of list) {
       if (budget <= 0) {
-        lines.push('- （条目过多，其余已省略）')
-        break
+        // 剩下的全部省略：逐个记 id，UI 才能精确标出「这条没进模型」。
+        truncated.push(entry.id)
+        omitted += 1
+        continue
       }
-      const content = entry.content.length > KNOWLEDGE_ENTRY_CAP
-        ? `${entry.content.slice(0, KNOWLEDGE_ENTRY_CAP)}…`
-        : entry.content
+      const over = entry.content.length > KNOWLEDGE_ENTRY_CAP
+      const content = over ? `${entry.content.slice(0, KNOWLEDGE_ENTRY_CAP)}…` : entry.content
+      if (over) clipped.push(entry.id)
       const tags = entry.tags.length > 0 ? `（标签：${entry.tags.join('、')}）` : ''
       const line = `- ${entry.title}${tags}：${content}`
       budget -= line.length
       lines.push(line)
+      injected += 1
+      injectedChars += line.length
     }
+    if (omitted > 0) lines.push(`- （条目过多，其余 ${omitted} 条已省略）`)
   }
-  return lines.join('\n')
+  return {
+    text: lines.join('\n'),
+    report: {
+      total: entries.length, entries: injected, chars: injectedChars,
+      truncated, clipped, sectionCap: KNOWLEDGE_SECTION_CAP, entryCap: KNOWLEDGE_ENTRY_CAP,
+    },
+  }
+}
+
+/**
+ * 只算「注入报告」，不渲染提示词正文——详情接口用。
+ *
+ * 与 {@link renderExpertGuidance} 共用同一个 `renderKnowledgeBase`，所以报告的
+ * 口径永远等于真正注入的口径（不会出现「报告说进了 20 条、实际进了 19 条」）。
+ * @param expert - 专家记录；未找到时返回 undefined。
+ * @returns 注入报告；专家不存在时为 undefined。
+ */
+export function knowledgeInjectionReport(expert: ExpertRecord | undefined): KnowledgeInjectionReport | undefined {
+  if (expert === undefined) return undefined
+  return renderKnowledgeBase(expert.knowledge).report
 }
 
 /**
@@ -106,8 +164,8 @@ export function renderExpertGuidance(expert: ExpertRecord | undefined): string {
     identity,
     '',
     expert.promptMd.trim(),
-    ...(knowledge.length > 0
-      ? ['', '── 专家知识库（历次研判沉淀，按类型分组；与上方框架互补使用）──', knowledge]
+    ...(knowledge.text.length > 0
+      ? ['', '── 专家知识库（历次研判沉淀，按类型分组；与上方框架互补使用）──', knowledge.text]
       : []),
     '',
     '── 输出纪律（始终生效，覆盖所有专项专家）──',

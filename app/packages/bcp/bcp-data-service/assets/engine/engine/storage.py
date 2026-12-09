@@ -799,6 +799,26 @@ def _clue_identity(direction, clue_type, evidence, record_ids=None) -> tuple:
 # 过滤后条数」逐 Tab 对账一致；文件/转账没有物化列，按 H040001 正文前缀判定
 # （与前端 kindOf 的 [文件]/[转账] 前缀同源），按需 COUNT，不加列、不回填。
 # TRIM 兜住入库时未归一的前后空白；NULL/空值统一按不匹配处理。
+# 聊天窗口单页条数上限（D6）。500 条一页约 240 KB JSON，再大浏览器解析和
+# 首屏渲染都会明显掉帧；超过这个值的 limit 一律截到上限，并在响应的
+# `applied_limit` / `capped` 里如实说明，绝不静默封顶。
+CHAT_PAGE_MAX = 500
+
+
+def _as_positive_int(value, default: int) -> int:
+    """宽容地把请求里的 limit/offset 转成正整数。
+
+    前端与宿主都会做参数清洗，但引擎是对外接口（agent 工具、脚本探针都会
+    直接调），`limit=abc` 这种值以前会一路抛 ValueError → 整个 chatTimeline
+    500。读接口遇到坏参数应当退回默认值，而不是让页面白屏。
+    """
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError, AttributeError):
+        return default
+    return parsed if parsed > 0 else default
+
+
 _CHAT_MEDIA_PREDICATES = {
     "image": "TRIM(COALESCE(json_extract(col_values,'$.J050021'),'')) = '02'",
     "voice": "TRIM(COALESCE(json_extract(col_values,'$.J050021'),'')) = '03'",
@@ -4213,8 +4233,12 @@ class RecordStore:
         mc = str(module_code or "").strip()
         pa = str(peer_account or "").strip()
         if not ac or not mc:
-            return {"total": 0, "owner_account": "", "offset": 0, "messages": []}
-        lim = max(1, min(int(limit), 500))
+            return {"total": 0, "owner_account": "", "offset": 0, "messages": [],
+                    "applied_limit": 0, "capped": False}
+        # 单页上限（D6）：超过就截到 CHAT_PAGE_MAX 并在响应里说明，调用方不必
+        # 靠「两个 limit 返回字节数一样」去猜自己是不是被静默截断了。
+        requested = _as_positive_int(limit, 100)
+        lim = max(1, min(requested, CHAT_PAGE_MAX))
         where, params = self._chat_conv_where(ac, mc, pa, owner_account)
         # 媒体 Tab（P1 聊天三栏）：media 非空时按类型过滤。谓词与 chat_conversations
         # 物化计数同口径（图片/语音/视频=J050021 码），保证「Tab 计数 = 过滤后条数」。
@@ -4331,7 +4355,10 @@ class RecordStore:
             talks.append(str(cv.get("H040006") or "").strip())
         self._attach_media_files(msgs, talks)
         return {"total": total, "owner_account": owner_seen, "offset": used_offset,
-                "anchor_id": anchor_id, "messages": msgs}
+                "anchor_id": anchor_id, "messages": msgs,
+                # D6：实际生效的单页条数与「是否被截断」。前端页码条据此提示
+                # 「单页上限 500 条」，API 调用方也不会把 5000 当成已生效。
+                "applied_limit": lim, "capped": requested > lim}
 
     def chat_media_counts(self, app_code: str, module_code: str = "",
                           peer_account: str = "", owner_account: str = "") -> dict:

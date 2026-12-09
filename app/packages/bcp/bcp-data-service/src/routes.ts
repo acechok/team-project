@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { EngineError } from './engine.ts'
 import { CaseError } from './cases.ts'
 import type { ExpertResult, ExpertStore } from './experts.ts'
-import { renderExpertGuidance } from './expert-guidance.ts'
+import { knowledgeInjectionReport, renderExpertGuidance } from './expert-guidance.ts'
 
 // ── 业务版本号（单一真源）──────────────────────────────────────────────────
 // 部署/验收以这常量为准：页面上的版本号（登录页 .foot、侧栏身份行）都从
@@ -457,6 +457,24 @@ function numberParam(params: URLSearchParams, key: string): number | undefined {
   if (raw === null || raw.length === 0) return undefined
   const value = Number(raw)
   return Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * `/bcp/api/stats` 走「记录分布」还是「磁盘快照」。
+ *
+ * 两种语义共用一个路径：磁盘快照（工作区占用/剩余空间，空间审计与导入预检
+ * 的既有调用）**不带任何参数**；记录分布（按天趋势 / 字段 Top10）至少带
+ * `task`、`tasks`、`groupBy` 之一。判据只认参数、不认调用顺序——历史上是靠
+ * 分支顺序决定的，磁盘快照那条无条件先 return，记录分布于是成了死代码。
+ *
+ * @param params - 请求的 query。
+ * @returns true = 记录分布；false = 磁盘快照。
+ */
+function wantsRecordStats(params: URLSearchParams): boolean {
+  // 与 `case 'stats'` 分支读取的参数一一对应；新增分布参数时这里必须同步，
+  // 否则又会退化成「静默返回磁盘快照」。
+  const distributionKeys = ['task', 'tasks', 'groupBy', 'column', 'module', 'q', 'since', 'until', 'top'] as const
+  return distributionKeys.some(key => textParam(params, key).length > 0)
 }
 
 // ── host filesystem browsing (package picker) ────────────────────────────────
@@ -1641,22 +1659,33 @@ async function handleApi(
   // 被拒的人还得知道「那是谁占的、删哪个」——尤其要能看见「磁盘上有库、
   // 任务列表里没有」的孤儿（超时导入的残骸，实测 335 MB，界面上无处可查）。
   // 走与其他读端点相同的登录闸；统计本身只读文件系统，不碰引擎。
+  //
+  // D1（2026-12-09）：`/bcp/api/stats` 有**两种**语义，此前这里无条件先
+  // `return`，把下面 `case 'stats'` 的记录分布分支变成了永远走不到的死代码
+  // ——带 `groupBy=day` 的请求照样拿到磁盘快照，`payload.buckets` 不存在，
+  // browse.js 的「按天趋势 / 字段 Top10」于是静默空白（不报错、不重试）。
+  // 现在的判定：**只有「一个分布参数都不带」才是磁盘快照**（空间审计脚本
+  // 与导入前预检的既有调用方全部属于这一类），带了任一参数就落到下面的
+  // `case 'stats'` 走记录分布。判据写成显式函数，避免下次再靠「谁先 return」。
   if (endpoint === 'stats') {
     if (req.method !== 'GET') {
       sendMethodNotAllowed(res, 'GET')
       return
     }
-    if (source.diskSnapshot === undefined) {
-      sendJson(res, 501, { error: { code: 'invalid_request', message: '当前宿主不支持空间统计（stats）' } })
+    if (!wantsRecordStats(params)) {
+      if (source.diskSnapshot === undefined) {
+        sendJson(res, 501, { error: { code: 'invalid_request', message: '当前宿主不支持空间统计（stats）' } })
+        return
+      }
+      try {
+        sendJson(res, 200, await source.diskSnapshot())
+      } catch (error: unknown) {
+        const bcp = asBcpError(error)
+        sendJson(res, STATUS_BY_CODE[bcp.code], { error: bcp })
+      }
       return
     }
-    try {
-      sendJson(res, 200, await source.diskSnapshot())
-    } catch (error: unknown) {
-      const bcp = asBcpError(error)
-      sendJson(res, STATUS_BY_CODE[bcp.code], { error: bcp })
-    }
-    return
+    // 记录分布：不在这里处理，继续往下走到 `switch (endpoint) → case 'stats'`。
   }
 
   // Import registry: what is being parsed right now. Reads nothing from disk —
@@ -2830,9 +2859,16 @@ export function registerEvidenceCenterRoutes(ctx: Context, source: EvidenceCente
     kind: 'prefix',
     path: PAGE_PREFIX,
     handler: (req, res) => {
-      if (refusedByFence(ctx, req, res)) return
       const { pathname, params } = splitUrl(req)
       const tail = pathname.length <= PAGE_PREFIX.length + 1 ? '' : pathname.slice(PAGE_PREFIX.length + 1)
+      // D2（2026-12-10）：版本号匿名可读。`dispatchApi` 里早有「version 在
+      // 鉴权门前」的分支，但**它根本执行不到**——connection fence 对 /bcp 下
+      // 所有匿名请求一律答空体 401（`refusedByFence` 走的是 res.end()，所以
+      // 连 JSON 都没有）。后果：登录页 `login.html` 与侧栏的版本号永远空，
+      // 而那正是「未登录时核对部署版本」的唯一手段。
+      // 只放行这一个端点（它只回一个 `{"version":"x.y"}`，无任何检材信息），
+      // 其余路径照旧先过 fence；方法/错误口径仍由 dispatchApi 负责。
+      if (tail !== 'api/version' && refusedByFence(ctx, req, res)) return
       if (tail === '' || tail === 'index.html') {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           sendMethodNotAllowed(res, 'GET')
@@ -3585,7 +3621,20 @@ async function handleExpertsApi(
       sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
       return
     }
-    sendJson(res, 200, { expert, versions: seats.experts.versions(id) })
+    // D3：把「知识库到底注入进去多少」一起回给 UI。单条 300 字、整段 6000 字
+    // 是必要的成本护栏，但截断以前只发生在提示词里、接口里看不出来，编辑端
+    // 以为 200 条都在生效。这个字段让 UI 能把没进模型的条目标出来。
+    const injected = knowledgeInjectionReport(expert)
+    if (injected !== undefined && (injected.truncated.length > 0 || injected.clipped.length > 0)) {
+      console.warn('[experts] 知识注入被截断 id=%s 条目=%d/%d 整段省略=%d 单条截短=%d 字符=%d 整段上限=%d',
+        expert.id, injected.entries, injected.total, injected.truncated.length,
+        injected.clipped.length, injected.chars, injected.sectionCap)
+    }
+    sendJson(res, 200, {
+      expert,
+      versions: seats.experts.versions(id),
+      ...(injected === undefined ? {} : { injected }),
+    })
     return
   }
   if (tail === 'versions' && req.method === 'GET') {

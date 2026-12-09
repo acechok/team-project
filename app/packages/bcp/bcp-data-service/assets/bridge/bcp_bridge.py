@@ -2363,6 +2363,64 @@ def _query_coverage_of(task_id: str) -> set:
         return set(_QUERY_COVERAGE.get(str(task_id), set()))
 
 
+def _annotate_media_texts(task_id: str, result: dict) -> None:
+    """把已识别的语音/图片/视频正文挂到查询命中行的 `values["媒体识别"]`。
+
+    **为什么需要**：解析链把语音转成了文字（sense-voice）、图片转成了描述
+    （vision）、视频转成了音轨+抽帧摘要，全部落在 task 库的 ``media_texts``。
+    但研判主链读的是 ``col_values`` 原值，媒体消息在模型眼里始终是一串包内
+    路径。实测（task_b7841897）：``H040001 = WeChat/Message/1793536767.wav``，
+    而同一文件的转写「时点。」就在 media_texts 里，模型看不到——媒体解析的
+    价值在研判环节整个丢掉。
+
+    **边界**：只读、只增字段、只对**已识别**（status=ok 且正文非空）的媒体
+    生效；没有 media_texts 的库（老检材）直接返回，一次查询都不多做。异常
+    一律吞掉并记日志——注解是增强，不能成为查询失败的新原因。
+    """
+    rows = result.get("rows")
+    if not rows:
+        return
+    try:
+        from engine import media_store
+        with _open(task_id) as store:
+            vmap = store.voice_texts()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("媒体正文注解跳过 task=%s: %s", task_id, exc)
+        return
+    if not vmap:
+        return
+    # 只保留「有正文」的那些：未识别的占位不该覆盖查询结果里的原始路径。
+    labelled = {k: v for k, v in vmap.items() if str(v.get("text") or "").strip()}
+    if not labelled:
+        return
+    tag_of = {"voice": "语音", "image": "图片", "video": "视频"}
+    for row in rows:
+        values = row.get("values")
+        if not isinstance(values, dict):
+            continue
+        found: list[str] = []
+        seen_body: set[str] = set()
+        for value in list(values.values()):
+            text = str(value or "").strip()
+            if not text or len(text) > 512 or media_store.is_remote(text):
+                continue
+            key = media_store.norm_key(text)
+            if not key or "/" not in key:
+                continue
+            hit = labelled.get(key.lower())
+            if hit is None:
+                continue
+            body = str(hit.get("text") or "").strip()
+            # 同一条媒体常同时出现在「内容」和「显示名」两列：同正文只写一次。
+            if body in seen_body:
+                continue
+            seen_body.add(body)
+            found.append("[" + tag_of.get(str(hit.get("kind") or ""), "媒体")
+                         + "·识别] " + body)
+        if found:
+            values["媒体识别"] = " ".join(found)[:1200]
+
+
 def _query_records(request: dict) -> dict:
     """Read-only structured query over one task's records, for the agent tools.
 
@@ -2395,6 +2453,15 @@ def _query_records(request: dict) -> dict:
         result = run_query(task_id, spec)
     except QueryError as exc:
         raise _Err(exc.code, exc.message)
+    # 媒体正文注入（2026-12-09）：语音转写 / 图片描述 / 视频分析的结果一直在
+    # media_texts 里，但**只有会话 AI 摘要**（storage.chat_transcript）把它们
+    # 换成文字；研判主链（bcp_query/bcp_run_code）拿到的仍是
+    # `WeChat/Message/1793536767.wav` 这种路径——模型据此只能得出「这里有个
+    # 语音文件」，等于「听不见」。
+    # 这里在工具出口做一次只读注解：命中行的取值里凡是能对上 media_texts 的
+    # 路径，就把识别正文一并写进 `values["媒体识别"]`。纯增量字段，不改列、
+    # 不改 total，任何异常都退回原结果（注解失败不能挡查询）。
+    _annotate_media_texts(task_id, result)
     if repeat_note:
         result["repeat_hint"] = repeat_note
         result["repeat_count"] = seen
@@ -4869,13 +4936,17 @@ def _chat_timeline(task_id: str, request: dict) -> dict:
     if not app_code or not module_code or not peer_account:
         raise _Err("invalid_request", "app_code, module_code and peer_account are required")
     media = str(request.get("media") or "").strip()
+    # limit/offset 一律走宽容解析：宿主会清洗参数，但 agent 工具与探针脚本
+    # 直接调本 op，`limit=abc` 以前会 ValueError → 整个 chatTimeline 500。
+    from engine.storage import _as_positive_int  # noqa: PLC0415 - 局部导入避免循环
     with _open(task_id) as store:
         payload = store.get_chat_messages(
             app_code,
             module_code=module_code,
             peer_account=peer_account,
-            limit=int(request.get("limit") or 100),
-            offset=int(request.get("offset") or 0),
+            limit=_as_positive_int(request.get("limit"), 100),
+            # 负数/非数字 offset 一律按 0 处理（首页），越界由引擎的 LIMIT/OFFSET 空页兜住。
+            offset=_as_positive_int(request.get("offset"), 0),
             jump_id=request.get("jump_id") or "",
             jump_ts=request.get("jump_ts") or 0,
             owner_account=owner_account,
