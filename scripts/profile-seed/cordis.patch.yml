@@ -1,0 +1,22 @@
+# Your patch layer for this dsh profile, applied after every bundle layer:
+# a top-level YAML array of loader patch entries (id-targeted config
+# overrides, disables, and insert lists; `!!js` expressions allowed).
+#
+# 注意：不要在这里手工声明 llm-pi-ai 的 providers——补丁条目会被宿主视为
+# 覆盖锁定、禁止运行时写入，模型配置页将无法保存。DeepSeek 基础路由由
+# bcp-data-service 在启动时从 config.cmd 的 LLM_CHAT_* 值自动合成；在模型
+# 配置页保存的会话模型由宿主运行时写入本文件（那是允许的写入路径）。
+# 本文件是首次启动种子（scripts\profile-seed），仅含静态偏好项。
+- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 2026-09-28.1
+- id: agent-preset-registry
+  name: "@deepseek-ai/dsh-agent-preset-registry"
+  config:
+    default: bcp
+    selectedDefault: bcp
+- id: locale
+  name: "@deepseek-ai/dsh-client-locale"
+  config:
+    preference: zh

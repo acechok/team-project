@@ -308,9 +308,35 @@ def _store(task_id: str):
         return store
 
 
-def _bump(task_id: str) -> None:
-    """Mark every cached read of one task stale after a write."""
+# D5 定向失效：把缓存按数据性质分两域记版本。元数据域（线索/事件链/报告/graph）
+# 看 `_VERSIONS`（每次写都推进，与历史行为一致）；records 数据域（modules/stats/
+# chat* 等只随检材解析结果变化的读）看 `_DATA_VERS`——它只在检材数据本身变化
+# 时推进。线索保存等纯元数据写（只动 clues/event_chains/kv_meta）不再连带把
+# stats/modules/chat 缓存打重建：此前一次 saveClue 会让同一任务下一次进页面把
+# 时间分布（300-450ms/次的全表扫描）全部重算，写库风暴反过来拖垮读路径。
+# records 数据目前只在导入/重建时变化（新库文件，文件 stamp 变化即签名失配），
+# 所以 `_DATA_VERS` 现在没有写入口，`data=True` 预留给未来直接改 records 的写路径。
+_DATA_VERS: dict = {}
+# 数据域缓存 key 前缀：命中其一的 `_cached` 条目按 `_DATA_VERS` 计签名。
+_DATA_KEY_SCOPES = ("modules:", "stats:", "chatPlatforms:", "chatAccounts:",
+                    "chatIndex:", "chatConv:")
+
+
+def _bump(task_id: str, data: bool = False) -> None:
+    """Mark cached reads of one task stale after a write (D5 定向失效).
+
+    失效策略：`_VERSIONS` 照旧每次写都推进（元数据域缓存照旧失效，行为不变）；
+    `data=True` 额外推进 `_DATA_VERS`，让数据域缓存也失效。纯元数据写（线索
+    保存/更正/废弃/复核、事件链合并）不传 data——records 数据没变，数据域缓存
+    继续命中。异常回退：数据域推进失败只丢一次定向失效（下次文件 stamp 变化
+    仍会兜底失配），绝不影响 `_VERSIONS` 主失效路径。
+    """
     _VERSIONS[task_id] = _VERSIONS.get(task_id, 0) + 1
+    if data:
+        try:
+            _DATA_VERS[task_id] = _DATA_VERS.get(task_id, 0) + 1
+        except Exception:
+            pass  # 回退：定向推进失败不影响既有失效行为
     # A5：该库文件 mtime 即将变化，全库签名缓存立刻失效（3s 窗口内不允许旧签名）。
     global _WS_SIG_CACHE
     _WS_SIG_CACHE = None
@@ -373,13 +399,41 @@ def _signature(task_ids) -> tuple:
     return tuple(parts)
 
 
+def _data_signature(task_ids) -> tuple:
+    """Identity of the records-data behind a read (D5 定向失效的数据域签名).
+
+    与 `_signature` 单任务分支的唯一差别是版本源：这里看 `_DATA_VERS`（只在
+    检材数据变化时推进），所以线索等元数据写不再改变这个签名——数据域缓存
+    （modules/stats/chat*）跨线索写继续命中。文件 stamp 口径与 `_signature`
+    一致，导入/重建（新文件）照常失配。
+    """
+    parts = []
+    for task_id in task_ids:
+        try:
+            info = _task_db_path(task_id).stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            stamp = (0, 0)
+        parts.append((task_id, stamp, _DATA_VERS.get(task_id, 0)))
+    return tuple(parts)
+
+
 def _cached(task_ids, key: str, build):
     """Memoize one read against the version of the tasks it covers (LRU).
 
     A hit moves the entry to the back so the hot reads (task list, graph,
     report) survive the churn of per-filter browse/stats entries.
     """
-    sig = _signature(task_ids)
+    try:
+        # D5 定向失效：records 数据域的 key（modules/stats/chat*）按 `_DATA_VERS`
+        # 计签名，其余 key 照旧走 `_signature`。异常回退现有行为：一律退回
+        # `_signature`（宁可多失效一次，不可用旧数据）。
+        if task_ids is not None and str(key).startswith(_DATA_KEY_SCOPES):
+            sig = _data_signature(task_ids)
+        else:
+            sig = _signature(task_ids)
+    except Exception:
+        sig = _signature(task_ids)
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
         if hit is not None:
@@ -2156,6 +2210,29 @@ def _read_bridge_meta(task_id: str) -> dict:
         return {}
 
 
+def _module_stats_counts(conn) -> tuple | None:
+    """模块树计数物化快路径：读 module_stats 并做一致性校验，可信才返回。
+
+    返回 (counts, deleted_counts)（module_code → 总数 / 已删除数）；表缺、空表、
+    SUM(total) 与 COUNT(*) 不一致、任何查询异常时返回 None，调用方回退
+    GROUP BY 老路径——物化错行绝不影响模块树正确性。COUNT 走 ix_rec_mod_del
+    覆盖索引（毫秒级），校验代价可忽略。纯函数：只依赖传入连接，可独立冒烟。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT module_code, total, deleted FROM module_stats").fetchall()
+        if not rows:
+            return None
+        live = int(conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] or 0)
+        if sum(int(r[1] or 0) for r in rows) != live:
+            return None
+        counts = {str(r[0]): int(r[1] or 0) for r in rows}
+        deleted_counts = {str(r[0]): int(r[2] or 0) for r in rows}
+        return counts, deleted_counts
+    except sqlite3.Error:
+        return None
+
+
 def _list_modules(task_id: str) -> list:
     """Parsed module tree for the evidence center."""
     return _cached([task_id], f"modules:{task_id}", lambda: _scan_modules(task_id))
@@ -2177,22 +2254,37 @@ def _scan_modules(task_id: str) -> list:
         ensure_read_indexes_async(db_path)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ensure_read_indexes_async failed for %s: %s", task_id, exc)
+    # 计数物化（读路径毫秒级）：同样只「登记+起后台线程」——表缺/空/漂移时的
+    # 全量回填由后台完成，本请求绝不扛；首读走下方 GROUP BY 老路径，回填落盘后
+    # 后续读自然命中 module_stats 快路径。触发失败也只告警，照旧回退老路径。
+    try:
+        from engine.storage import ensure_module_stats_async
+        ensure_module_stats_async(db_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ensure_module_stats_async failed for %s: %s", task_id, exc)
     conn = sqlite3.connect(str(db_path))
     try:
-        # 已删除计数：优先走 records.deleted 列（新库入库写入 / 旧库 RecordStore 打开时回填）；
-        # 从未迁移的旧库无该列时回退 JSON 提取（与 _deleted_flag 同口径 H010029=1）。
-        has_deleted = any(
-            r[1] == "deleted" for r in conn.execute("PRAGMA table_info(records)").fetchall())
-        # 一次扫描同时得出总计数与已删除计数：分两条 GROUP BY 会把同一张表
-        # 扫两遍（159k 行上实测 130ms → 65ms），而模块树是每次进数据页都要读的。
-        flag = ("CASE WHEN deleted = 1 THEN 1 ELSE 0 END" if has_deleted
-                else "CASE WHEN json_extract(col_values,'$.H010029') = '1' THEN 1 ELSE 0 END")
         counts = {}
         deleted_counts = {}
-        for code, total, deleted in conn.execute(
-                f"SELECT module_code, COUNT(*), SUM({flag}) FROM records GROUP BY module_code").fetchall():
-            counts[code] = int(total or 0)
-            deleted_counts[code] = int(deleted or 0)
+        # 快路径：物化表直读 + SUM(total)=COUNT(*) 一致性校验（毫秒级）。表缺、
+        # 空、回填中途、增量维护漂移、人为改动等任何不一致都返回 None。
+        stats = _module_stats_counts(conn)
+        if stats is not None:
+            counts, deleted_counts = stats
+        else:
+            # —— 老路径 GROUP BY（回退兜底，勿删）：物化不可信时的唯一事实来源 ——
+            # 已删除计数：优先走 records.deleted 列（新库入库写入 / 旧库 RecordStore 打开时回填）；
+            # 从未迁移的旧库无该列时回退 JSON 提取（与 _deleted_flag 同口径 H010029=1）。
+            has_deleted = any(
+                r[1] == "deleted" for r in conn.execute("PRAGMA table_info(records)").fetchall())
+            # 一次扫描同时得出总计数与已删除计数：分两条 GROUP BY 会把同一张表
+            # 扫两遍（159k 行上实测 130ms → 65ms），而模块树是每次进数据页都要读的。
+            flag = ("CASE WHEN deleted = 1 THEN 1 ELSE 0 END" if has_deleted
+                    else "CASE WHEN json_extract(col_values,'$.H010029') = '1' THEN 1 ELSE 0 END")
+            for code, total, deleted in conn.execute(
+                    f"SELECT module_code, COUNT(*), SUM({flag}) FROM records GROUP BY module_code").fetchall():
+                counts[code] = int(total or 0)
+                deleted_counts[code] = int(deleted or 0)
         # 会话数：聊天模块的会话索引（私聊/群聊各一张表里的一行一个会话）。
         # 非聊天模块为 0，页面据此只在有会话的模块上显示「会话 / 记录」。
         try:
@@ -4322,7 +4414,64 @@ def _scan_tasks() -> list:
             "platform": str(brief.get("platform") or ""),
         })
     tasks.sort(key=lambda item: item["total_rows"], reverse=True)
+    # 驻留库预热（读路径三件套）：任务列表刚扫完，顺势把最近活动的 task db 的
+    # 驻留 RecordStore 在后台建好——首个进证据中心的请求不再付打开+PRAGMA+
+    # 建表的冷启动。daemon 线程，进行中则由 _WARM_STORES_INFLIGHT 跳过；启动
+    # 失败不影响本次返回值。
+    if not _WARM_STORES_INFLIGHT.is_set():
+        try:
+            threading.Thread(target=_warm_stores_bg, daemon=True).start()
+        except Exception:
+            pass
     return tasks
+
+
+# 驻留库预热（读路径三件套）防重入 flag：_store() 自带 _STORE_LOCK 与 LRU，
+# 重复预热无害，这里只是避免两轮同时扫盘/开库互相抢 IO。
+_WARM_STORES_INFLIGHT = threading.Event()
+
+
+def _warm_stores_bg(delay_s: float = 0.0) -> None:
+    """按库文件最近活动预建驻留 RecordStore（读路径三件套）。
+
+    取 WORK_DIR 下 task_*.db 按 mtime 最新的最多 _STORES_CAP 个，逐个走现有
+    `_store(task_id)` 预建驻留库。RecordStore.__init__ 的全部工作就是打开连接
+    + 基础 PRAGMA（WAL/busy_timeout）+ 幂等的建表兜底 DDL + 厂家码回读，没有
+    任何更重的活，正合“预热只做打开”的边界。单个失败静默跳过（只记日志）；
+    已在预热中（_WARM_STORES_INFLIGHT）直接返回；全程不抛——后台预热不能
+    影响任何前台读。
+    """
+    if _WARM_STORES_INFLIGHT.is_set():
+        return
+    # check-then-set 有极小竞窗，最坏情形是两轮预热并发跑一遍（_store 幂等），
+    # 不值得为此加锁。置位放在 sleep 之前：启动延迟窗口里来了 scan 触发，直接
+    # 跳过，避免两条预热同时排队。
+    _WARM_STORES_INFLIGHT.set()
+    try:
+        if delay_s > 0:
+            time.sleep(delay_s)
+        from config import WORK_DIR
+        entries = []
+        for path in Path(WORK_DIR).glob("task_*.db"):
+            try:
+                if path.stat().st_size == 0:
+                    # 0 字节空壳（见 _scan_tasks 的口径）跳过：打开它反而会把
+                    # 壳养大，复活一个本该清掉的文件。
+                    continue
+                entries.append((path.stat().st_mtime_ns, path.stem[len("task_"):]))
+            except OSError:
+                continue
+        # mtime 最新优先：最近被写/被看的库最可能马上再被读。
+        entries.sort(reverse=True)
+        for _, task_id in entries[:max(_STORES_CAP, 0)]:
+            try:
+                _store(task_id)
+            except Exception as exc:  # noqa: BLE001 - 单库失败不拖累其余
+                logger.info("warm store %s skipped: %s", task_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("store warmup skipped: %s", exc)
+    finally:
+        _WARM_STORES_INFLIGHT.clear()
 
 
 def _chat_platforms(task_id: str) -> list:
@@ -7736,6 +7885,78 @@ def _op_report_path(req: dict) -> dict:
     return {"path": str(path), "size_bytes": path.stat().st_size, "format": fmt}
 
 
+# browse 常驻连接池（读路径三件套）：`_browse` 原先每请求裸开一条
+# sqlite3.connect，打开 WAL/-shm 与首页磁盘读每次重付。这里按 task 缓存连接
+# 复用；上限可用 BCP_BROWSE_CONNS_CAP 调，<=0 表示整体停用（全部退回裸开，
+# 即现状）。不复用驻留 RecordStore 的连接，原因有二：它的查询都持有自带重入
+# 锁 `_lock`，而 borrow 只能整段持有——browse 的整页查询（含 COUNT(*)）会把
+# 该任务的全部 store 流量（stats/chat/线索页）串行化，属于并发劣化；且
+# RecordStore 没有对外的裸 SQL 只读查询入口。所以退而求其次只池化裸连接，
+# 行为与现状完全同构（同样的连接参数、同样的异常面）。
+_BROWSE_CONNS: dict = {}
+_BROWSE_CONNS_LOCK = threading.Lock()
+_BROWSE_CONNS_CAP = int(os.getenv("BCP_BROWSE_CONNS_CAP", "4"))
+
+
+@contextlib.contextmanager
+def _browse_conn(task_id: str, db_path: Path):
+    """借一条 browse 连接：池命中复用，未命中裸开并登记；异常一律回退裸开。
+
+    回退路径（保证行为不劣于现状）：池命中但连接已失效（库被删、连接已被
+    关闭、磁盘错误）→ 关掉失效连接后直接 `sqlite3.connect` 裸开一条新的，
+    且这条回退出来的连接用完即关不入池；查询中途抛错（含应用层 `_Err`）的
+    连接同样用完即关，绝不把可疑连接留在池里。
+    """
+    pooled = False  # 本条连接是否来自池
+    keep = True     # 归还时是否回池：裸开新连接默认入池，回退/出错路径不入池
+    conn = None
+    try:
+        with _BROWSE_CONNS_LOCK:
+            conn = _BROWSE_CONNS.pop(task_id, None)
+        if conn is not None:
+            # 失效探针：库被删/连接已关闭会在这里抛 sqlite3.Error → 走回退。
+            conn.execute("SELECT 1").fetchone()
+            pooled = True
+        else:
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA busy_timeout=5000")
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conn = sqlite3.connect(str(db_path))
+        pooled = False
+        keep = False
+    try:
+        yield conn
+    except BaseException:
+        # 查询中途出错：连接状态可疑（库被删/磁盘错误），用完即关不入池。
+        keep = False
+        raise
+    finally:
+        try:
+            if keep and _BROWSE_CONNS_CAP > 0:
+                with _BROWSE_CONNS_LOCK:
+                    # 重新插入即刷新 recency（dict 保序），再按上限逐出最旧者。
+                    _BROWSE_CONNS[task_id] = conn
+                    while len(_BROWSE_CONNS) > _BROWSE_CONNS_CAP:
+                        stale = _BROWSE_CONNS.pop(next(iter(_BROWSE_CONNS)))
+                        try:
+                            stale.close()
+                        except Exception:
+                            pass
+            else:
+                conn.close()
+        except Exception:
+            # 归还失败（锁异常等极端情况）兜底关闭，不留悬挂句柄。
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None, query: str = "",
             orphan: str = "") -> dict:
     """One page of parsed records from a module, ordered by physical row order.
@@ -7764,8 +7985,8 @@ def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None
         from engine.storage import norm_for_search, _escape_like
         keyword = norm_for_search(query)
     orphan = str(orphan or "").strip()
-    conn = sqlite3.connect(str(db_path))
-    try:
+    # 读路径三件套：优先复用池里的 browse 连接；池失效/停用自动回退为裸开。
+    with _browse_conn(task_id, db_path) as conn:
         cols = _module_columns(conn, module_code)
         fills = _column_fill(conn, module_code)
         where = " WHERE module_code=?"
@@ -7799,8 +8020,6 @@ def _browse(task_id: str, module_code: str, cursor: str, limit: int, offset=None
             sql += " ORDER BY rowid LIMIT ? OFFSET ?"
             params.extend([size, start or 0])
         rows = conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
 
     columns, colmeta = _column_view(cols)
     # fill / distinct 让页面区分「schema 里有这列」「有数据」「数据有区分度」，
@@ -7900,7 +8119,17 @@ def _op_delete_task(req: dict) -> dict:
             store.close()
         except Exception:
             pass
+    # browse 连接池（读路径三件套）里若有本任务的复用连接，先关掉：Windows 上
+    # 开着句柄会让下面的 unlink 卡满 8 次重试（与驻留 store 同理）。
+    with _BROWSE_CONNS_LOCK:
+        browse_conn = _BROWSE_CONNS.pop(task_id, None)
+    if browse_conn is not None:
+        try:
+            browse_conn.close()
+        except Exception:
+            pass
     _VERSIONS.pop(task_id, None)
+    _DATA_VERS.pop(task_id, None)
     # A5：库文件已删除，全库签名缓存立刻失效。
     global _WS_SIG_CACHE  # noqa: F824 - 模块级变量，函数内声明赋值
     _WS_SIG_CACHE = None
@@ -8455,6 +8684,10 @@ async def _main() -> None:
     # PyAV 单独 0.17s，与 ASR 并行时变成 44s——LoadLibrary 期间不释放 GIL）。
     # 视觉排在前面，它 set 自己的信号后图片识别立刻可用，ASR 再慢慢加载。
     threading.Thread(target=_safe_warm_media, daemon=True).start()
+    # 驻留库预热（读路径三件套）：延迟 2 秒再按 mtime 预建最常访问 task db 的
+    # 驻留 RecordStore，让首个进证据中心的请求直接命中驻留库；延后是为了不抢
+    # listTasks/文档链/视觉预热的首屏 IO。
+    threading.Thread(target=_warm_stores_bg, args=(2.0,), daemon=True).start()
 
     loop = asyncio.get_running_loop()
     while True:

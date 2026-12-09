@@ -3229,10 +3229,23 @@
     if (!chatContext) {
       mid.hidden = true
       mid.innerHTML = ''
+      syncLayout.midKey = ''
       return
     }
+    // 中栏滚动位置保持：列表身份（task|app|owner|标签|搜索词|索引就绪）未变时，
+    // 点会话、翻消息页等重绘不该把用户滚到的位置弹回顶部；身份变了（换账号、
+    // 换过滤词、索引从壳到就绪）才回顶。浏览器整栏 innerHTML 重建必然归零，
+    // 所以重建前先把 scrollTop 存起来。
+    const midKey = [state.taskId, state.chatApp, state.chatOwner || '',
+      state.chatTab || '', state.convQuery || '',
+      chatIndexOf(state.taskId).loaded ? '1' : '0'].join('|')
+    const prevList = qs('.db-mid-list', mid)
+    const keep = (prevList && syncLayout.midKey === midKey) ? prevList.scrollTop : 0
+    syncLayout.midKey = midKey
     mid.hidden = false
     mid.innerHTML = renderMid()
+    const list = qs('.db-mid-list', mid)
+    if (list && keep > 0) list.scrollTop = keep
     bindMid(mid)
   }
 

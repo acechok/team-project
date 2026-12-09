@@ -322,6 +322,155 @@ def ensure_read_indexes_async(db_path) -> None:
     t.start()
 
 
+# ============================================================
+# 模块树计数物化（module_stats）：读路径毫秒级，回退兜底是硬性要求
+# ============================================================
+# 模块树 _scan_modules 每次缓存 miss 都对 records 做全表 GROUP BY（15 万行
+# SSD ~190ms / HDD 数秒）。物化到 module_stats 后读侧直查本表（几十行，毫秒级），
+# 并校验 SUM(total)=COUNT(*)（COUNT 走 ix_rec_mod_del 覆盖索引，毫秒级）：
+# 校验不过/表缺/查询异常一律回退老 GROUP BY 路径（bridge 侧代码保留不删）。
+# 只物化 records 计数（total+deleted）；会话计数维持 chat_conversations 直读。
+_MODULE_STATS_DDL = (
+    "CREATE TABLE IF NOT EXISTS module_stats ("
+    " module_code TEXT PRIMARY KEY,"
+    " total    INTEGER NOT NULL,"
+    " deleted  INTEGER NOT NULL,"
+    " updated  INTEGER NOT NULL)",
+)
+_MODULE_STATS_LOCK = threading.Lock()
+# 防重入：同库同时只允许一个回填/对账线程；线程完成后自行摘除，6 小时对账可重触发。
+_MODULE_STATS_ACTIVE: set = set()
+_MODULE_STATS_THREADS: set = set()
+# 漂移对账周期：物化值超过 6 小时且库有写活动（文件比物化值新）才后台重算一次。
+_MODULE_STATS_STALE_SECS = 6 * 3600
+
+
+def _module_stats_deleted_flag(cols: set) -> str:
+    """已删除计数的 SQL 片段：与 _scan_modules 同口径。
+
+    新库/已迁移库走 records.deleted 列；从未迁移的旧库无该列时回退
+    json_extract(col_values,'$.H010029')（DELETE_STATUS=1 视为已删除）。
+    """
+    if "deleted" in cols:
+        return "CASE WHEN deleted = 1 THEN 1 ELSE 0 END"
+    return "CASE WHEN json_extract(col_values,'$.H010029') = '1' THEN 1 ELSE 0 END"
+
+
+def _rebuild_module_stats(db_key: str) -> None:
+    """全量回填/对账 module_stats：独立连接 + commit；失败只告警，读侧回退老路径。
+
+    先 DELETE 再 INSERT：清库/重入库后消失的模块不留残留行——残留会让读侧
+    SUM 校验永远不过、每次都白白回退 GROUP BY。整体一个事务，中途失败读侧
+    照旧回退，不会读到半截数据。
+    """
+    try:
+        conn = sqlite3.connect(db_key, timeout=5)
+        try:
+            conn.execute(_MODULE_STATS_DDL[0])
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
+            if "module_code" not in cols:
+                return  # 极早期库连 records 都没有，无物化可言
+            flag = _module_stats_deleted_flag(cols)
+            conn.execute("DELETE FROM module_stats")
+            conn.execute(
+                "INSERT OR REPLACE INTO module_stats (module_code, total, deleted, updated) "
+                f"SELECT module_code, COUNT(*), COALESCE(SUM({flag}), 0), "
+                "CAST(strftime('%s','now') AS INTEGER) "
+                "FROM records GROUP BY module_code")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"module_stats 回填失败（读侧将回退 GROUP BY）: {e}")
+
+
+def _module_stats_worker(db_key: str) -> None:
+    """后台回填/对账线程主体：干完活自行从 ACTIVE 集合摘除，允许下次重触发。"""
+    try:
+        _rebuild_module_stats(db_key)
+    finally:
+        with _MODULE_STATS_LOCK:
+            _MODULE_STATS_ACTIVE.discard(db_key)
+            _MODULE_STATS_THREADS.discard(threading.current_thread())
+
+
+def ensure_module_stats_async(db_path) -> None:
+    """读热路径入口：模块计数物化表的「登记 + 起后台线程」，立即返回不阻塞首读。
+
+    - 表缺/空：后台全量回填（单条 INSERT…SELECT GROUP BY 扫一遍 records；
+      请求路径绝不扛回填——首读仍走 bridge 的 GROUP BY 老路径，回填落盘后
+      后续读自然命中物化值）。
+    - 表非空但 updated 距今超过 6 小时且库文件比物化值新（有写活动）：
+      后台全量重算对账一次，防止长期增量维护累积漂移。
+    防重入：同库同时只一个回填线程。本函数自身的每个查询/DDL 都在 try/except
+    内，失败只告警——读侧 SUM 校验兜底，最多回退老路径，绝不影响正确性。
+    """
+    key = str(db_path)
+    try:
+        conn = sqlite3.connect(key, timeout=5)
+        try:
+            conn.execute(_MODULE_STATS_DDL[0])
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated), 0) FROM module_stats").fetchone()
+        finally:
+            conn.close()
+        rows, newest = int(row[0] or 0), int(row[1] or 0)
+        stale = rows > 0 and (time.time() - newest) > _MODULE_STATS_STALE_SECS
+        wrote_lately = False
+        if stale:
+            # 库有写活动的粗信号：主库或 -wal 文件比物化值新（WAL 下写入先落 -wal）。
+            wrote_lately = max(
+                (Path(p).stat().st_mtime for p in (key, key + "-wal") if Path(p).exists()),
+                default=0.0) > newest
+        if not rows or (stale and wrote_lately):
+            with _MODULE_STATS_LOCK:
+                if key in _MODULE_STATS_ACTIVE:
+                    return
+                _MODULE_STATS_ACTIVE.add(key)
+                t = threading.Thread(target=_module_stats_worker, args=(key,),
+                                     name=f"mod-stats-{Path(key).stem}", daemon=True)
+                _MODULE_STATS_THREADS.add(t)
+            t.start()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"module_stats 回填触发失败（读侧将回退 GROUP BY）: {e}")
+
+
+def refresh_module_stats_for(conn, module_codes) -> None:
+    """入库路径的增量维护：对指定模块按 records 重算一行 module_stats。
+
+    宁重算不臆加：INSERT OR REPLACE 覆盖同 id 行、清库追加等场景下纯增量
+    ±N 容易漂，而单模块 COUNT 走 ix_rec_mod_del 覆盖索引毫秒级，重算最稳。
+    模块行已无记录时删除物化行（对齐 GROUP BY 口径：无行不出模块）。
+    UPSERT 用 ON CONFLICT DO UPDATE——runtime sqlite 3.50.4 ≥ 3.24 已支持
+    （引擎里 _CHAT_UNATTRIBUTED_UPSERT 同语法）。不 commit：跟随调用方事务。
+    任何异常只告警，不阻断导入；物化错行由读侧 SUM 校验兜底回退。
+    """
+    codes = sorted({str(c or "") for c in (module_codes or []) if c})
+    if not codes:
+        return
+    try:
+        conn.execute(_MODULE_STATS_DDL[0])
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
+        flag = _module_stats_deleted_flag(cols)
+        now = int(time.time())
+        for code in codes:
+            row = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM({flag}), 0) "
+                "FROM records WHERE module_code = ?", (code,)).fetchone()
+            total, deleted = int(row[0] or 0), int(row[1] or 0)
+            if total <= 0:
+                conn.execute("DELETE FROM module_stats WHERE module_code = ?", (code,))
+                continue
+            conn.execute(
+                "INSERT INTO module_stats (module_code, total, deleted, updated) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(module_code) DO UPDATE SET "
+                "total = excluded.total, deleted = excluded.deleted, "
+                "updated = excluded.updated", (code, total, deleted, now))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"module_stats 增量维护失败（读侧将回退 GROUP BY）: {e}")
+
+
 def _record_id(archive_key: str, file_seq: int, row_idx: int, row: list) -> str:
     """行唯一 ID：归档/文件序号/行号#内容哈希。同值不同位置也是不同 ID，且可校验内容。"""
     raw = "\x1f".join(str(c) for c in row)
@@ -872,6 +1021,17 @@ class RecordStore:
         );
         CREATE INDEX IF NOT EXISTS ix_appnorm_disp ON app_norm(disp_name);
         CREATE INDEX IF NOT EXISTS ix_appnorm_source ON app_norm(source);
+        -- 模块树计数物化：每模块 (总行数, 已删除数)。读侧 _scan_modules 校验
+        -- SUM(total)=COUNT(*) 通过后直读本表（毫秒级），不再每次全表 GROUP BY；
+        -- 只物化 records 计数，会话计数维持 chat_conversations 直读。
+        -- 入库路径 refresh_module_stats_for 增量维护，后台 6h 漂移对账兜底；
+        -- 任何不一致由读侧回退 GROUP BY 老路径，物化错行不影响正确性。
+        CREATE TABLE IF NOT EXISTS module_stats (
+            module_code TEXT PRIMARY KEY,
+            total       INTEGER NOT NULL,   -- 该模块 records 行数（含已删除）
+            deleted     INTEGER NOT NULL,   -- 其中 deleted=1 的行数
+            updated     INTEGER NOT NULL    -- 物化时间 Unix 秒；超 6h 且库有写活动触发后台对账
+        );
         """)
         # 兼容旧任务库：event_chains 缺 stages 列则补齐（叙事阶段 v2）
         ec = [r[1] for r in self._conn.execute("PRAGMA table_info(event_chains)")]
@@ -936,6 +1096,13 @@ class RecordStore:
                     "UPDATE records SET deleted = "
                     "CASE WHEN json_extract(col_values,'$.H010029') = '1' THEN 1 ELSE 0 END")
                 self._conn.commit()
+                # 口径刚从 json_extract 兜底切到实体列：作废计数物化表，让读侧
+                # 触发后台回填按新口径重算，避免两套口径混存造成 SUM 校验不过。
+                try:
+                    self._conn.execute("DELETE FROM module_stats")
+                    self._conn.commit()
+                except Exception as e:  # noqa: BLE001 - 表不存在/库只读时静默
+                    logger.warning(f"module_stats 迁移作废失败（回填时会按新口径重建）: {e}")
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"records.deleted 回填失败，将用 json_extract 兜底: {e}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS ix_rec_occur_ts ON records(occur_ts)")
@@ -1851,6 +2018,9 @@ class RecordStore:
             self._conn.execute("DELETE FROM entities")
             self._conn.execute("DELETE FROM chat_conversations")
             self._conn.execute("DELETE FROM chat_unattributed")
+            # 计数物化表同步清空：records 已清，残留物化行会让读侧 SUM 校验
+            # 永远不过（每次都白白回退 GROUP BY）。表已由 _create_tables 幂等建好。
+            self._conn.execute("DELETE FROM module_stats")
             # kv_meta 是惰性建表的（见 save_deepdive_log）：新建库首次入库时它还不存在，
             # 直接 DELETE 会抛 no such table，把整个解析带崩。先按同一份 DDL 建表。
             self._conn.execute(
@@ -1872,6 +2042,8 @@ class RecordStore:
         # 进不了会话树的聊天行计数（对方账号/应用码为空）：同一行循环顺手累计，
         # 入库结束后写入 chat_unattributed。见 _chat_orphan_accumulate。
         orphan_accum: dict = {}
+        # 本批入库触到的模块码（文件粒度收集）：收口时对这些模块重算 module_stats
+        # 增量行。INSERT OR REPLACE 覆盖同 id 行的场景下纯增量 ±N 不可靠，重算最稳。
         # 行级分批缓冲：达 BATCH_SIZE 即落盘提交，控制单事务体量与内存峰值
         pending_rec = []
         pending_ent = []
@@ -1932,6 +2104,7 @@ class RecordStore:
             dataset_code = (getattr(stats, "dataset_code", "") or "").strip()
             # 模块码口径统一走 stats_module_code：GAB 声明优先，无声明才回退文件名
             module_code = stats_module_code(stats)
+            module_touched.add(module_code)
             headers = list(getattr(stats, "headers", []) or [])
 
             # GAB 010015 字段 schema（无 XML 来源时为空串）
@@ -2146,6 +2319,20 @@ class RecordStore:
                 logger.warning(f"chat_unattributed 写入失败（不影响入库）: {e}")
             orphan_accum.clear()
             _mark("conv", _t_orphan)
+
+        # 计数物化表增量维护：对本批触到的模块逐个重算（覆盖索引单模块 COUNT
+        # 毫秒级）。clear_first 时表已随 records 一起清空，这里只写本批模块行，
+        # 物化表从入库起就与 records 一致，首读即可命中快路径、无需等后台回填。
+        # 失败只告警不影响入库——读侧 SUM 校验兜底回退 GROUP BY 老路径。
+        if module_touched:
+            _t_ms = time.monotonic()
+            refresh_module_stats_for(self._conn, module_touched)
+            try:
+                self._conn.commit()
+            except Exception as e:
+                logger.warning(f"module_stats 增量维护 commit 失败（不影响入库）: {e}")
+            module_touched.clear()
+            _mark("mstats", _t_ms)
 
         # 物化表覆盖标记：行循环按注册表全模块聚合，所以首个文件（清库重建）入库
         # 结束时标记「全部模块已覆盖」。多文件追加的后续文件不碰它——它们只带来
@@ -5398,4 +5585,7 @@ def ingest_document_rows(task_id: str, rows: list[dict], archive_key: str = ""):
         conn.execute(
             "UPDATE modules SET total_rows = (SELECT COUNT(*) FROM records WHERE module_code = ?) "
             "WHERE module_code = ?", (module_code, module_code))
+        # 计数物化表同步重算该模块行（INSERT OR REPLACE 覆盖同 id 行，重算最稳；
+        # 失败只告警，读侧 SUM 校验兜底回退 GROUP BY）。
+        refresh_module_stats_for(conn, [module_code])
         conn.commit()

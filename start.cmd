@@ -73,6 +73,22 @@ if errorlevel 1 (
   exit /b 1
 )
 
+rem ---- bcp profile seed (first run) --------------------------------------
+rem The zip cannot ship dsh-home (accounts/audit/model-config runtime state),
+rem but app-boot refuses to start without a valid profile dir ("profile bcp
+rem does not exist"). Seed the four static profile files from templates on
+rem first run; LLM providers are deliberately NOT seeded — the base route is
+rem mirrored from config.cmd at startup, and model-page saves are runtime
+rem writes into cordis.patch.yml by the host itself.
+if not exist "%ROOT%dsh-home\profiles\bcp\package.json" (
+  echo [INIT] First run: seeding bcp profile files...
+  if not exist "%ROOT%dsh-home\profiles\bcp" mkdir "%ROOT%dsh-home\profiles\bcp"
+  copy /y "%ROOT%scripts\profile-seed\package.json" "%ROOT%dsh-home\profiles\bcp\" >nul
+  copy /y "%ROOT%scripts\profile-seed\cordis.yml" "%ROOT%dsh-home\profiles\bcp\" >nul
+  copy /y "%ROOT%scripts\profile-seed\pnpm-workspace.yaml" "%ROOT%dsh-home\profiles\bcp\" >nul
+  copy /y "%ROOT%scripts\profile-seed\cordis.patch.yml" "%ROOT%dsh-home\profiles\bcp\" >nul
+)
+
 rem ---- bcp profile plugin junctions (rebuilt every start; self-healing) --
 set "PROFILE_NM=%ROOT%dsh-home\profiles\bcp\node_modules\@deepseek-ai"
 if not exist "%PROFILE_NM%" mkdir "%PROFILE_NM%"

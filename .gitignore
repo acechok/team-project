@@ -19,7 +19,7 @@ runtime/bcp-server.env
 .trae/
 *.log
 
-# WorkBuddy 本地工作区
+# === WorkBuddy 本地工作区 ===
 .workbuddy/
 
 # === 大体积二进制模型（>100MB 超 GitHub 限制，从部署包获取）===

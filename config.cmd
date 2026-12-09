@@ -73,16 +73,28 @@ if not defined LLM_CHAT_CONTEXT_LENGTH set "LLM_CHAT_CONTEXT_LENGTH=128000"
 if not defined LLM_CHAT_MAX_TOKENS set "LLM_CHAT_MAX_TOKENS=4096"
 
 rem ---- Multi-user resource caps (optional) -----------------------------
-rem Resident per-task caches in the data bridge. Defaults match the shipped
-rem single-user values; raise ONLY with the memory budget formula in mind
-rem (README-部署.md, section "内存预算"). Rough budget: one store slot ~0.2GB
-rem upper bound (open sqlite connection + memoized answers), one cache slot
-rem ~tens of MB. For ~5-10 concurrent users on a 16GB machine the defaults
-rem below are already sized correctly; touch only if users report "results
-rem recompute after revisiting" (too small) or the box runs out of memory
-rem (too large).
-if not defined BCP_STORES_CAP set "BCP_STORES_CAP=8"
+rem Resident per-task caches in the data bridge. The store pool keeps
+rem per-task sqlite connections open; evicted tasks must pay a full
+rem reopen (WAL setup + migration + index backfill) on their next visit,
+rem which shows up as "occasionally slow case loading". The default is
+rem sized for ~20 concurrent accounts on a 16GB machine: 16 slots cost
+rem ~3.2GB worst-case upper bound, well below actual use (module counts
+rem are now materialized, so slots are lighter than the estimate).
+rem One cache slot is ~tens of MB. Touch these only if the box runs out
+rem of memory (lower them) or users report "results recompute after
+rem revisiting" (raise STORES_CAP first). Memory budget details:
+rem README-部署.md, section "内存预算".
+if not defined BCP_STORES_CAP set "BCP_STORES_CAP=16"
 if not defined BCP_CACHE_CAP set "BCP_CACHE_CAP=96"
+
+rem ---- Import concurrency ----------------------------------------------
+rem Packages entering the parse engine at the same time. Parsing is the
+rem CPU/disk-heavy phase; serial-by-default protects throughput of the
+rem running import and keeps per-package latency stable. 2 overlaps two
+rem imports nicely on a 4-core SSD box (typical ~20-account deployment);
+rem keep 1 only on HDD or when a single huge package monopolizes the disk.
+rem Hard cap is 4 (enforced server-side).
+if not defined BCP_IMPORT_CONCURRENCY set "BCP_IMPORT_CONCURRENCY=2"
 
 rem ---- Disk precheck (P0-8) --------------------------------------------
 rem Library bytes as a multiple of the source package. 120 was calibrated on
@@ -110,6 +122,7 @@ echo   LLM_CHAT_BASE_URL   = %LLM_CHAT_BASE_URL%
 echo   LLM_CHAT_CONTEXT    = %LLM_CHAT_CONTEXT_LENGTH% / max out %LLM_CHAT_MAX_TOKENS%
 echo   BCP_STORES_CAP      = %BCP_STORES_CAP%   (resident task stores, memory budget in README)
 echo   BCP_CACHE_CAP       = %BCP_CACHE_CAP%   (per-task answer cache slots)
+echo   BCP_IMPORT_CONCURRENCY = %BCP_IMPORT_CONCURRENCY%   (packages parsing at once, cap 4)
 rem Import deadline (ms). Left unset the service uses 1800000 (30 min); set it
 rem here, not in runtime\patch.yml, when one very large package needs longer.
 if defined BCP_PREPARE_TIMEOUT_MS (echo   BCP_PREPARE_TIMEOUT_MS = %BCP_PREPARE_TIMEOUT_MS%) else echo   BCP_PREPARE_TIMEOUT_MS = ^(default 1800000^)
