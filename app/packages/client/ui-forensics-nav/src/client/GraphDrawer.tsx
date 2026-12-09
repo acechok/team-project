@@ -281,7 +281,11 @@ function Overview(props: {
                   {props.nameOf(otherKey)}
                 </span>
                 <span style={{ fontSize: TYPE.micro, color: C.faint }}>
-                  {edge.type === 'transfer' ? '资金' : '同线索'} ×{edge.weight}
+                  {edge.type === 'transfer'
+                    ? '资金'
+                    : edge.tier === 'contact'
+                      ? ((edge.channels ?? []).includes('private') ? '直接对话' : '同群')
+                      : edge.tier === 'inference' ? '推断' : '同线索'} ×{edge.weight}
                 </span>
               </button>
             )

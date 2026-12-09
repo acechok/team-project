@@ -14,7 +14,7 @@ import { viewAge } from './graph/views'
 import type { SavedView } from './graph/views'
 import { LineSample, ShapeSample } from './GraphCanvas'
 import {
-  C, KIND, KIND_KEYS, PROOF, PROOF_KEYS, ROLE_KEYS, TYPE,
+  C, DASH, KIND, KIND_KEYS, PROOF, PROOF_KEYS, ROLE_KEYS, TYPE,
   kindStyle, roleStyle, suspicionStyle, primaryKind,
 } from './graph/theme'
 import type { GraphEdge, GraphNode } from './graph/types'
@@ -405,7 +405,7 @@ export function Legend(props: {
             </div>
           </div>
           <div>
-            <div style={{ fontSize: TYPE.micro, color: C.mute, marginBottom: 3 }}>关系（线型＝种类，粗细＝次数）</div>
+            <div style={{ fontSize: TYPE.micro, color: C.mute, marginBottom: 3 }}>关系（颜色＝种类，粗细＝次数）</div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px 10px' }}>
               {KIND_KEYS.map((key) => {
                 const count = counts.kinds[key] ?? 0
@@ -427,6 +427,20 @@ export function Legend(props: {
                   </button>
                 )
               })}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: TYPE.micro, color: C.mute, marginBottom: 3 }}>关系线型（证据档优先）</div>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: TYPE.micro, color: C.sub }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <LineSample dash={undefined} tone={C.mute} />
+                有记录
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <LineSample dash={DASH.dot} tone={C.mute} />
+                推断
+              </span>
+              <span style={{ color: C.faint, lineHeight: '16px' }}>其余按关系种类的线型</span>
             </div>
           </div>
           <div>
@@ -550,17 +564,27 @@ export function EdgeTipCard(props: {
     }}>
       <div style={{ fontSize: TYPE.body, color: C.ink, display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'baseline' }}>
         <b>{from.label}</b>
-        <span style={{ color: kind.tone }}>{edge.type === 'transfer' ? '→' : '—'}</span>
+        <span style={{ color: kind.tone }}>
+          {edge.type === 'transfer' ? '→' : edge.tier === 'inference' ? '⋯' : edge.tier === 'contact' ? '═' : '—'}
+        </span>
         <b>{to.label}</b>
         {edge.dir === 'both' ? <span style={{ fontSize: TYPE.micro, color: C.mute }}>双向</span> : null}
       </div>
       <div style={{ fontSize: TYPE.micro, color: C.mute, marginTop: 5 }}>
         {edge.type === 'transfer'
           ? '资金往来（按行为词判定，方向取自叙述顺序）'
-          : '同一条线索中被一起提及'}
+          : edge.tier === 'contact'
+            ? ((edge.channels ?? []).includes('private')
+                ? '私聊直接对话记录（可回查原文）'
+                : '同处一个群（按群号匹配）')
+            : edge.tier === 'inference'
+              ? '推断关系：由同案特征推演，未见直接记录'
+              : '同一条线索中被一起提及'}
       </div>
       <div style={{ fontSize: TYPE.micro, color: C.sub, marginTop: 3 }}>
-        {edge.weight} 条线索支撑 · {kind.label}
+        {edge.tier === 'contact'
+          ? `${edge.weight} 处会话记录`
+          : edge.tier === 'inference' ? `${edge.weight} 条推断` : `${edge.weight} 条线索支撑`} · {kind.label}
         {edge.sources > 0 ? ` · ${edge.sources} 个来源` : ''}
         {edge.cross_task === true ? ' · 跨检材' : ''}
       </div>

@@ -2779,6 +2779,154 @@ def _cluster_key_of(finding: dict) -> str:
     return f"{subject}|{clue_type}|{date_match.group(1)}"
 
 
+# ── 主体合法性：不是人的串不许进图 ──────────────────────────────────────────
+# 「取证检材」是三台设备加三个人名的集合，「接收方宋金木/韦老成」是一份名单。
+# 从前它们各自被当成"一个人"落在图上：卡片写着名字，点开却是一个集合，两个
+# 真主体反而被并进这一个人里。判定放在解析出口，拦下整串；真人和无锚昵称
+# （「半夜游侠」这种只有昵称的嫌疑人）照旧放行。
+_SUBJECT_ROLE_PREFIX_RE = re.compile(
+    r"^(?:接收方|发送方|收件方|寄件方|付款方|收款方|转出方|转入方|"
+    r"对方|另一方|名单|清单|相关人|同行人|同案人|联系人)[:：\s]*")
+_SUBJECT_THING_RE = re.compile(
+    r"(检材|送检|取证|样本|硬盘|U\s?盘|存储卡|手机|平板|电脑|设备|"
+    r"银行卡|账本|笔记本|电脑主机)")
+_SUBJECT_LIST_SEP_RE = re.compile(r"[/／]")
+# 「伤者身份未载明」「对面人员名单未载明」：字段值写的是"没查到什么"，
+# 不是一个人的名字。这类串落成节点，卡片点开只有一句"未载明"。
+_SUBJECT_UNKNOWN_RE = re.compile(
+    r"(未载明|未明确|未查明|未核实|无法核实|不详|待查|不明|暂无|待核实)")
+# 被切碎的残片：「及朋友」「与A-怕她伤鑫」——切分符把半句话留在了行首。
+_SUBJECT_FRAGMENT_RE = re.compile(r"^[及与和、，]")
+# 泛称：办案里指"某一类人"，画成节点等于给每个案件加一个"其他人"。
+_SUBJECT_GENERIC = {"各线对手方", "对手方", "关联人", "对方人员", "其他人员",
+                    "相关人员", "同案人", "同伙", "作案人", "嫌疑人", "被害人",
+                    "受害人", "机主亲友", "群内成员", "未知人员"}
+_NAMEISH_RE = re.compile(r"^[\u4e00-\u9fa5·]{2,6}$")
+# 名单里每一段的形态：「韦老成」或「韦老成两台机主」。只剥尾部的量词+角色，
+# 不动名字本身——「再睡一秒分别通报」剩的"通报"不是量词，所以拆不动。
+_NAME_HEAD_RE = re.compile(
+    r"^([\u4e00-\u9fa5·]{2,6}?)(?:两|三|四|五|几)?(?:台|部|个)?"
+    r"(?:机主|设备|手机|电脑|人员|账号|微信|QQ)?$")
+
+
+def _name_head(piece: str) -> str:
+    """「韦老成两台机主」→「韦老成」；「接收方宋金木」→「宋金木」；不成形态返回空串。"""
+    text = _SUBJECT_ROLE_PREFIX_RE.sub("", str(piece or "").strip()).strip()
+    match = _NAME_HEAD_RE.match(text)
+    return match.group(1) if match else ""
+
+
+def _subject_is_noise(label: str, segment: str, anchors: list) -> bool:
+    """True when this cell is not a person and must not become a graph node.
+
+    三条判据都只在"没有身份锚"时生效：带 wxid/手机号的串一律放行——锚已经
+    证明它是一个可核验实体，宁可多一个点，也不要被正则误伤拦掉真人。
+    """
+    text = str(label or "").strip()
+    if not text:
+        return True
+    if anchors:
+        return False
+    # 泛称与"未载明"族：写的是"没查到什么"，不是一个人的名字。
+    if text in _SUBJECT_GENERIC:
+        return True
+    if _SUBJECT_UNKNOWN_RE.search(text):
+        return True
+    # 切分残留的残片（「及朋友」「与A-怕她伤鑫」）。
+    if _SUBJECT_FRAGMENT_RE.match(text):
+        return True
+    # 角色前缀 + 名单（「接收方宋金木/韦老成」）本身就是一份清单，不是某个人。
+    if _SUBJECT_ROLE_PREFIX_RE.match(text) and _SUBJECT_LIST_SEP_RE.search(text):
+        return True
+    # 物证/设备（「取证检材」）。带锚的设备（「手机 159…」）已在上面放行。
+    if _SUBJECT_THING_RE.search(text):
+        return True
+    # 斜杠两侧是一句话而不是两个人（「再睡一秒分别通报/放话」）：能按人名拆的
+    # 交给 _graph_filter_subjects 拆，这里只拦拆不动的。
+    if _SUBJECT_LIST_SEP_RE.search(text):
+        pieces = [p for p in _SUBJECT_LIST_SEP_RE.split(text) if p.strip()]
+        if any(len(p) > 6 for p in pieces):
+            return True
+    # 整句被当成主体：无括注且 12 字以上。"机主与梦泪与朋友一同前往"正好踩线，
+    # 而真名（含少数民族名 10 字）够不到，阈值定在这里不误伤。
+    if len(text) >= 12 and not re.search(r"[（(]", str(segment or "")):
+        return True
+    return False
+
+
+def _graph_filter_subjects(subs: list, dropped: list) -> list:
+    """Drop non-person cells; split compound names like「宋金木/韦老成」into two."""
+    kept = []
+    for label, segment in subs:
+        anchors = _anchor_of(label) or _anchor_of(segment)
+        # 先试着按人名拆（「宋金木/韦老成两台机主」其实是两个人），拆得动就
+        # 拆，拆不动再判噪声。「陈四华/黄艳」这类带锚的不拆：那更可能是同一
+        # 个人的两个账号。
+        if not anchors and _SUBJECT_LIST_SEP_RE.search(label):
+            pieces = [p.strip() for p in _SUBJECT_LIST_SEP_RE.split(label) if p.strip()]
+            heads = [_name_head(p) for p in pieces]
+            if len(heads) >= 2 and all(heads):
+                for head in heads:
+                    kept.append((head, segment))
+                continue
+        if _subject_is_noise(label, segment, anchors):
+            if len(dropped) < 50 and label not in dropped:
+                dropped.append(label)
+            continue
+        kept.append((label, segment))
+    return kept
+
+
+# ── 证据级接触边 ────────────────────────────────────────────────────────────
+# 共现边只说明"两个主体在同一段叙述里被一起提到"，强度与侦查价值都有限。
+# 聊天记录自带会话结构，据此可以判定两人是否真的直接对话、或同处一个群——
+# 这是可回查原文的事实，不是模型叙述，因此单独成一档。
+_CHAT_MODULE_PRIVATE = "020500"   # 私聊：B040003=机主账号，B060002=对方账号
+_CHAT_MODULE_GROUP = "020600"     # 群聊：B040017=群 id，B040024=群名，B060002=本条发送者
+_GRAPH_MAX_SESSION_MEMBERS = 12   # 同群两两成边的成员上限，防组合爆炸
+
+# 边档强弱：接触（有记录）> 共现（同一段叙述）> 推断（模型推演）。合并同一条
+# 边时只升不降，且档位决定前端文案——推演边绝不能读起来像证据。
+_GRAPH_TIER_RANK = {"contact": 3, "sessions": 3, "co-occur": 2, "inference": 1}
+
+
+def _graph_session_of(col_values, module_code):
+    """(session_key, members, channel, channel_name) for one chat record, else None.
+
+    session_key 有意不含检材 id：同一个群号/同一对账号在不同检材里出现时应当
+    合并——两个包各自导出却进了同一个群，本身就是最强的一条关联。
+    不认识的模块返回 None：宁可不建边，也不按猜测的字段位硬套。
+    """
+    mc = str(module_code or "").strip()
+    if mc not in (_CHAT_MODULE_PRIVATE, _CHAT_MODULE_GROUP):
+        return None
+    try:
+        cv = json.loads(col_values or "{}")
+    except Exception:
+        return None
+    if not isinstance(cv, dict):
+        return None
+
+    def _val(name: str) -> str:
+        text = str(cv.get(name) or "").strip()
+        return "" if text.lower() in ("none", "null", "nan") else text
+
+    owner = _val("B040003")
+    peer = _val("B060002") or _val("B060004")
+    if mc == _CHAT_MODULE_GROUP:
+        group = _val("B040017")
+        if not group:
+            return None
+        members = {a for a in (owner, peer) if a}
+        if not members:
+            return None
+        return ("group:" + group, members, "group", _val("B040024"))
+    if not owner or not peer or owner == peer:
+        return None
+    members = {owner, peer}
+    return ("pair:" + "|".join(sorted(members)), members, "private", "")
+
+
 def _graph_subjects(cell: str) -> list:
     """Split one who/with_whom cell into `(label, segment)` pairs.
 
@@ -2796,6 +2944,9 @@ def _graph_subjects(cell: str) -> list:
         # 括号可能是配对或只有右半边（截断的 who 单元格），两侧都切。
         label = re.split(r"[（()）]", part)[0].strip()
         label = re.split(r"[，,]", label)[0].strip()
+        # 「将军等」「用户880 等」：前面那个人是真主体，"等"只是"还有其他"。
+        # 只在"等"收尾或后接数量词时剥——「等风来」这类昵称不能动。
+        label = re.sub(r"等(?=$|\s*\d|人)", "", label).strip()
         label = re.sub(r"(?<=[0-9A-Za-z])等.*$", "", label).strip()
         if len(label) < 2 or label in _GRAPH_NOISE or label in ("未明确", "群成员", "好友", "对方"):
             continue
@@ -2910,6 +3061,10 @@ def _build_graph(req: dict) -> dict:
         return node
 
     clue_total = 0
+    # 证据级接触边：会话结构先按账号收集，等主体的身份锚对上账号后再登记持有人。
+    rec_sessions: dict = {}   # record id → session key
+    sessions: dict = {}       # session key → {accounts, channel, name, owners}
+    dropped_subjects: list = []   # 被拦下的非人串（诊断用，回传给调用方核对）
     for tid in task_ids:
         conn = sqlite3.connect(str(_task_db_path(tid)))
         try:
@@ -2933,16 +3088,30 @@ def _build_graph(req: dict) -> dict:
                         if isinstance(rid, (str, int)):
                             wanted.add(str(rid))
             stamps: dict = {}
+            # 同一批反查顺带取会话结构（证据级接触边要用），不另起一次全表扫描。
             wanted_list = sorted(wanted)
             for start in range(0, len(wanted_list), 800):
                 chunk = wanted_list[start:start + 800]
                 ph = ",".join("?" * len(chunk))
-                for rid, ots, olocal in conn.execute(
-                        f"SELECT id, occur_ts, occur_local FROM records WHERE id IN ({ph})",
+                for rid, ots, olocal, mc, cv in conn.execute(
+                        f"SELECT id, occur_ts, occur_local, module_code, col_values "
+                        f"FROM records WHERE id IN ({ph})",
                         chunk):
-                    if ots is None:
+                    if ots is not None:
+                        stamps[str(rid)] = (float(ots), str(olocal or ""))
+                    sess = _graph_session_of(cv, mc)
+                    if sess is None:
                         continue
-                    stamps[str(rid)] = (float(ots), str(olocal or ""))
+                    skey, accounts, channel, sname = sess
+                    rec_sessions[str(rid)] = skey
+                    slot = sessions.get(skey)
+                    if slot is None:
+                        slot = sessions[skey] = {
+                            "accounts": set(), "channel": channel,
+                            "name": sname, "owners": {}, "refs": [],
+                        }
+                    slot["accounts"].update(accounts)
+                    slot["refs"].append({"task": tid, "record": str(rid)})
         finally:
             conn.close()
         for cid, ctype, evidence, grade, rec_json, extra, src in rows:
@@ -2954,8 +3123,12 @@ def _build_graph(req: dict) -> dict:
                 em = {}
             # 待核查观察（引擎无锚降级条目）不进图谱：没有 record_ids，who/
             # with_whom 全是模型叙述，落进来只会虚增「身份未落地」主体与孤点。
-            if em.get("unanchored_observation") or em.get("claim_type") == "INFERENCE":
+            if em.get("unanchored_observation"):
                 continue
+            # 推断条目（claim_type=INFERENCE）从前整条跳过，等于把"模型推演出来的
+            # 同案关系"从图上抹掉，图只长得出一条没边的线。现在放行，但整条线索
+            # 降为推断档：边标 tier=inference、前端虚线弱化，绝不当证据呈现。
+            is_inference = em.get("claim_type") == "INFERENCE"
             who = str(em.get("who") or "")
             whom = str(em.get("with_whom") or "")
             what = str(em.get("what") or "")
@@ -2965,17 +3138,19 @@ def _build_graph(req: dict) -> dict:
             # 一条线索的时间 = 它引用的记录里最早的那个（同一线索的多条记录通常
             # 是同一件事在不同模块的落地）。取不到就留空，不拿线索写入时间冒充。
             clue_stamp = None
+            ref_ids: list = []
             if rec_json:
                 try:
                     refs_list = _json.loads(rec_json)
                 except Exception:
                     refs_list = []
                 if isinstance(refs_list, list):
-                    picked = [stamps[str(r)] for r in refs_list if str(r) in stamps]
+                    ref_ids = [str(r) for r in refs_list if isinstance(r, (str, int))]
+                    picked = [stamps[r] for r in ref_ids if r in stamps]
                     if picked:
                         clue_stamp = min(picked, key=lambda pair: pair[0])
-            who_subs = _graph_subjects(who)
-            whom_subs = _graph_subjects(whom)
+            who_subs = _graph_filter_subjects(_graph_subjects(who), dropped_subjects)
+            whom_subs = _graph_filter_subjects(_graph_subjects(whom), dropped_subjects)
             if not who_subs and not whom_subs:
                 continue
             clue_total += 1
@@ -2986,6 +3161,17 @@ def _build_graph(req: dict) -> dict:
                 # 不拿整行文本兜底——那会把旁观者并进首个主体。
                 anchors = _anchor_of(label) or _anchor_of(segment)
                 node = node_for(label, anchors)
+                # 证据级接触边取证：这个主体的锚出现在某条被引用记录的会话
+                # 成员里 → 它确实处在该会话中，登记为该会话的持有人。只在有锚
+                # 时登记：无锚昵称没法证明"群里的 wxid_x 就是这个人"，猜不得。
+                if anchors and ref_ids:
+                    for rid in ref_ids:
+                        skey = rec_sessions.get(rid)
+                        if skey is None:
+                            continue
+                        slot = sessions.get(skey)
+                        if slot is not None and any(a in slot["accounts"] for a in anchors):
+                            slot["owners"].setdefault(node["key"], label)
                 if tid not in node["tasks"]:
                     node["tasks"].append(tid)
                 seen = (tid, int(cid))
@@ -3015,6 +3201,9 @@ def _build_graph(req: dict) -> dict:
                     word in f"{what} {violation}"
                     for word in ("转账", "红包", "收款", "付款", "汇款", "提现", "充值"))
                 edge_type = "transfer" if (fund_move and "fund" in kinds) else "co-occur"
+                # 档位与关系性质分开存：type 说"是什么关系"（资金/共现），
+                # tier 说"凭什么这么说"（有记录/同叙述/推演）。前端两个都要。
+                edge_tier = "inference" if is_inference else "co-occur"
                 for wl, wl_segment in who_subs:
                     for wr, wr_segment in whom_subs:
                         if wl == wr:
@@ -3038,12 +3227,17 @@ def _build_graph(req: dict) -> dict:
                                 # 展开；160 字常在句子中间断掉，抄进报告读不通。
                                 "sample": narrative[:600],
                                 "grade": "",
+                                "tier": edge_tier,
+                                "channels": [],
                                 "_ab": 0, "_ba": 0,
                                 "_first": None, "_last": None,
                                 "_sources": set(),
                             }
                         if edge_type == "transfer":
                             edge["type"] = "transfer"
+                        if _GRAPH_TIER_RANK.get(edge_tier, 0) > \
+                                _GRAPH_TIER_RANK.get(str(edge.get("tier") or ""), 0):
+                            edge["tier"] = edge_tier
                         edge["weight"] += 1
                         if pair == ek:
                             edge["_ab"] += 1
@@ -3202,6 +3396,63 @@ def _build_graph(req: dict) -> dict:
         edges.clear()
         edges.update(merged)
 
+    # ── 证据级接触边（contact）────────────────────────────────────────────────
+    # 放在同人回并之后：节点 key 在这里已被改写过，用旧 key 建边会指向一个已
+    # 消失的点，图上一条也画不出来。
+    contact_sessions = 0
+    for skey, slot in sessions.items():
+        owners: dict = {}
+        for stale_key, label in slot["owners"].items():
+            final_key = resolve(stale_key)
+            if final_key in nodes:
+                owners.setdefault(final_key, label)
+        if len(owners) < 2:
+            continue
+        # 大群里两两配对会爆炸（12 人 = 66 条边），按线索数截断。
+        pairs_src = sorted(owners, key=lambda k: -nodes[k]["clue_count"])
+        pairs_src = pairs_src[:_GRAPH_MAX_SESSION_MEMBERS]
+        used = False
+        for i in range(len(pairs_src)):
+            for j in range(i + 1, len(pairs_src)):
+                left, right = pairs_src[i], pairs_src[j]
+                if left == right:
+                    continue
+                pair = (left, right) if left <= right else (right, left)
+                edge = edges.get(pair)
+                if edge is None:
+                    edge = edges[pair] = {
+                        "a": pair[0], "b": pair[1], "type": "co-occur",
+                        "weight": 0, "clue_ids": [], "tasks": [],
+                        "kinds": ["social"], "suspicion": "",
+                        "sample": "", "grade": "",
+                        "tier": "contact", "channels": [],
+                        "_ab": 0, "_ba": 0,
+                        "_first": None, "_last": None,
+                        "_sources": set(),
+                    }
+                if pair == (left, right):
+                    edge["_ab"] += 1
+                else:
+                    edge["_ba"] += 1
+                edge["weight"] += 1
+                if _GRAPH_TIER_RANK.get("contact", 0) > \
+                        _GRAPH_TIER_RANK.get(str(edge.get("tier") or ""), 0):
+                    edge["tier"] = "contact"
+                if "social" not in edge["kinds"]:
+                    edge["kinds"].append("social")
+                chan = str(slot.get("channel") or "")
+                if chan and chan not in edge["channels"] and len(edge["channels"]) < 4:
+                    edge["channels"].append(chan)
+                if not edge.get("sample") and slot.get("name"):
+                    edge["sample"] = f"同群：{slot['name']}"
+                for ref in slot["refs"][:6]:
+                    if ref["task"] not in edge["tasks"]:
+                        edge["tasks"].append(ref["task"])
+                edge["_sources"].add("session:" + skey)
+                used = True
+        if used:
+            contact_sessions += 1
+
     # 度数：分面过滤后前端要按「还剩几条边」重排卡片大小，先算好省一轮本地聚合。
     degree: dict = {}
     for edge in edges.values():
@@ -3245,6 +3496,10 @@ def _build_graph(req: dict) -> dict:
         # 重复计入会虚抬"多少个来源印证"。
         e["sources"] = len(e.pop("_sources", set()))
         e["grade"] = str(e.get("grade") or "")
+        # 档位一定有值：缺省按共现走，前端据此选文案与线型，不能拿到空串。
+        if not e.get("tier"):
+            e["tier"] = "co-occur"
+        e["channels"] = list(e.get("channels") or [])
         if len(e["tasks"]) > 1:
             e["cross_task"] = True
     same_name_hints = [
@@ -3261,6 +3516,15 @@ def _build_graph(req: dict) -> dict:
         # 前端「基于 N 条线索」用它，不能用节点 clue_count 求和——同一线索
         # 涉及 3 个主体会在 3 个节点上各记一次，求和等于把数据量吹三倍。
         "total_clues": clue_total,
+        # 三档边各多少条：调用方据此判断这批线索的证据密度，不用自己再数。
+        "tiers": {
+            "contact": sum(1 for e in edge_list if e["tier"] == "contact"),
+            "co-occur": sum(1 for e in edge_list if e["tier"] == "co-occur"),
+            "inference": sum(1 for e in edge_list if e["tier"] == "inference"),
+        },
+        "contact_sessions": contact_sessions,
+        # 被拦下的非人串（「取证检材」这类）：回传给调用方核对是否误伤。
+        "dropped_subjects": dropped_subjects,
         "kinds": [
             {"key": kind, "edges": sum(1 for e in edge_list if kind in e["kinds"])}
             for kind in _GRAPH_KINDS

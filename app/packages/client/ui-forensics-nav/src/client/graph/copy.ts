@@ -47,6 +47,10 @@ export interface RelationInput {
   crossTask?: boolean | undefined
   firstLocal?: string
   lastLocal?: string
+  /** 证据档：contact 有记录 / co-occur 同线索 / inference 推演。缺省按共现。 */
+  tier?: 'contact' | 'co-occur' | 'inference'
+  /** contact 边的会话通道（private 私聊 / group 同群）。 */
+  channels?: readonly string[]
 }
 
 function dayOf(stamp: string | undefined): string {
@@ -66,17 +70,37 @@ export function spanText(first?: string, last?: string): string {
 /**
  * W13.2 关系造句器：把一条边的全部要素读成一句可入报告的中文。
  * 例：`张三向李四转账 3 次（资金往来，2026-01-05 至 2026-01-07，跨 2 份检材）`
+ *
+ * 分档造句：有聊天记录支撑的关系不能说成"被一起提及"，推演出来的关系更不能
+ * 说得像事实——这句话是要抄进报告的，措辞决定它读起来是线索还是结论。
  */
 export function relationSentence(rel: RelationInput): string {
   const from = rel.from || '未命名主体'
   const to = rel.to || '未命名主体'
-  const base = rel.type === 'transfer'
-    ? `${from}向${to}转账 ${rel.weight} 次`
-    : `${from}与${to}在同一条线索中被一起提及 ${rel.weight} 次`
+  const tier = rel.tier ?? 'co-occur'
+  const hasPrivate = (rel.channels ?? []).includes('private')
+  let base: string
+  if (tier === 'inference') {
+    base = rel.type === 'transfer'
+      ? `${from}被推定向${to}转账 ${rel.weight} 次`
+      : `${from}与${to}被推定为同案关系`
+  } else if (tier === 'contact' && rel.type === 'transfer') {
+    base = `${from}向${to}转账 ${rel.weight} 次`
+  } else if (tier === 'contact') {
+    base = hasPrivate
+      ? `${from}与${to}有直接对话记录，共 ${rel.weight} 处`
+      : `${from}与${to}同处一个群，共 ${rel.weight} 处`
+  } else if (rel.type === 'transfer') {
+    base = `${from}向${to}转账 ${rel.weight} 次`
+  } else {
+    base = `${from}与${to}在同一条线索中被一起提及 ${rel.weight} 次`
+  }
   const tags: string[] = []
+  if (tier === 'inference') tags.push('推断·未见直接记录')
+  if (tier === 'contact' && rel.type === 'transfer') tags.push('有记录')
   const kind = rel.type === 'transfer' ? '资金往来' : labelOfKind(rel.kinds[0] ?? 'other')
   if (kind.length > 0) tags.push(kind)
-  tags.push(spanText(rel.firstLocal, rel.lastLocal))
+  if (tier !== 'inference') tags.push(spanText(rel.firstLocal, rel.lastLocal))
   if (rel.dir === 'both' && rel.type === 'transfer') tags.push('双方互有转账')
   if (rel.crossTask === true) tags.push('跨检材')
   return `${base}（${tags.join('，')}）`
