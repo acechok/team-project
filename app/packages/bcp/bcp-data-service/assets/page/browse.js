@@ -1971,8 +1971,19 @@
     const hasTrend = trend.length > 0
     const hasRank = rank.length >= 2
     if (!hasTrend && !hasRank && state.stats !== null) {
-      // 两个聚合都没回来（模块无时间列也没有可用列）：概览没有信息量，收起。
-      return ''
+      // 两个聚合都没回来（模块无时间列也没有可用列，如 020400）：概览确实没有
+      // 信息量，但**不能静默消失**——以前这里 return ''，整块概览连同标题一起
+      // 不见，用户看到的是又一次「空白」，会当成数据没读出来（N3）。现在留一句
+      // 空态，带上模块名与模块码，用既有的 db-ov + db-empty 样式，不另造样式。
+      const code = String(module.module_code || state.moduleCode || '').trim()
+      const label = modLabel(module)
+      const who = code.length > 0 && label !== code ? label + '（' + code + '）' : (code || label)
+      return '<section class="db-ov" id="dbOv">'
+        + '<div class="db-ov-head"><h3>模块概览</h3><span class="range">不适用</span></div>'
+        + '<div class="db-ov-body"><div class="db-empty">'
+        + esc(who) + ' 没有可统计的时间列，也没有可比较的取值分布，概览不适用。'
+        + '<br>记录明细、检索与导出不受影响；共 ' + fmtNum(Number(module.record_count) || 0) + ' 条记录。'
+        + '</div></div></section>'
     }
 
     // 概览只统计未被删除的记录（与 stats 口径一致）；检材里标记为已删除的
