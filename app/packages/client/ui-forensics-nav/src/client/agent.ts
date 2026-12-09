@@ -468,6 +468,78 @@ export function caseConversations(
 }
 
 /**
+ * Fill the case → Workspace cache from the Host without needing a plugin
+ * Context (the analysis panel is a slot factory and has no `ctx`).
+ *
+ * A conversation started on the phone is a real Workspace member on the Host,
+ * but this browser never opened the case's analysis entry, so the module-level
+ * workspace caches are cold and `latestCaseWorkspaceSession` / the sync helper
+ * cannot locate the Workspace. Calling this once per case (on panel mount)
+ * makes the directory resolvable from the snapshot alone.
+ * @param caseId - case whose Workspace coordinates should be cached.
+ */
+export async function ensureCaseWorkspaceCache(caseId: string | undefined): Promise<void> {
+  if (caseId === undefined || caseId.length === 0) return
+  if (sessionWorkspaceIdCache.has(caseId) || sessionWorkspacePathCache.has(caseId)) return
+  await caseWorkspaceTarget(caseId)
+}
+
+/**
+ * Conversations this case owns on the Host Workspace that the local
+ * `caseConversations` registry does not know about — i.e. threads created from
+ * another client (the phone). Read-only: never writes to localStorage, so a PC
+ * rename/delete still follows the existing local-registration semantics.
+ *
+ * The Workspace directory is the durable source: every client binds new
+ * Sessions to the same case Workspace, and `sessionIds` is kept in manual order
+ * with the newest first. Cross-checking the Host Session catalog drops archived
+ * ids and blank drafts, matching the panel's local-row filtering.
+ * @param caseId - case to list external conversations for.
+ * @param sessions - Host Session controller (for existence / title / blank).
+ * @param workspaces - Host Workspace controller (for the case directory).
+ */
+export function workspaceCaseConversations(
+  caseId: string | undefined,
+  sessionById: Record<string, { title?: string, blank?: boolean }>,
+  workspaceItems: ReadonlyArray<{
+    workspaceId: string, path: string, sessionIds: ReadonlyArray<string>,
+  }>,
+  workspaceReady: boolean,
+): Array<{ sessionId: string, title: string, createdAt: number }> {
+  if (caseId === undefined || caseId.length === 0) return []
+  if (!workspaceReady) return []
+
+  // Resolve the case Workspace: prefer the remembered id, fall back to path.
+  let workspace = undefined as (typeof workspaceItems)[number] | undefined
+  const rememberedId = sessionWorkspaceIdCache.get(caseId)
+  if (rememberedId !== undefined) {
+    workspace = workspaceItems.find(item => item.workspaceId === rememberedId)
+  }
+  if (workspace === undefined) {
+    const target = sessionWorkspacePathCache.get(caseId)
+    if (target !== undefined && target.length > 0) {
+      workspace = workspaceItems.find(item => sameDirectory(item.path, target))
+    }
+  }
+  if (workspace === undefined) return []
+
+  const localIds = new Set(readCaseConversations(caseId).map(item => item.sessionId))
+  const result: Array<{ sessionId: string, title: string, createdAt: number }> = []
+  for (const id of workspace.sessionIds) {
+    const sessionId = String(id)
+    if (localIds.has(sessionId)) continue
+    const summary = sessionById[sessionId]
+    if (summary === undefined || summary.blank === true) continue
+    result.push({
+      sessionId,
+      title: summary.title ?? '',
+      createdAt: 0,
+    })
+  }
+  return result
+}
+
+/**
  * The case's **primary** conversation id (the `case:{id}` mapping), if this
  * browser remembers one. Read-only list helper: the panel merges it into the
  * list head so存量案件（主对话尚未登记进列表）也能直接切回主对话，无需先

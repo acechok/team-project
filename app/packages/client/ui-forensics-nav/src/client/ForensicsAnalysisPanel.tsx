@@ -24,14 +24,15 @@ import { caseIdFromRoute, getOpenCaseId, getOpenRoute } from './bridge.ts'
 import { NS } from './locales.ts'
 import { ScopePanel } from './ScopePanel.tsx'
 import {
-  caseConversations, clearCaseDraft, forgetCaseConversation, pendingCaseDraft,
-  primaryCaseConversation, registerCaseConversation,
+  caseConversations, clearCaseDraft, ensureCaseWorkspaceCache, forgetCaseConversation,
+  pendingCaseDraft, primaryCaseConversation, registerCaseConversation,
+  workspaceCaseConversations,
 } from './agent.ts'
 import { useAnalysisScope } from './useAnalysisScope.ts'
 
 /** Owner share the analysis panel receives: the translator, sessions and panel state. */
 export type ForensicsAnalysisPanelProps = PropsLocale<typeof NS>
-  & Pick<PropsRuntime<'root'>, 'useSessions' | 'usePanelInfo'>
+  & Pick<PropsRuntime<'root'>, 'useSessions' | 'useWorkspaces' | 'usePanelInfo'>
   & PropsRenderSlots<'forensics.analysis.conversation'>
   & {
     /** Notified with the new task ids after an in-place scope re-bind. */
@@ -325,7 +326,7 @@ function TrashIcon(): ReactNode {
  * @returns the three-column analysis workbench.
  */
 export function ForensicsAnalysisPanel({
-  useSessions, renderSlot, onStartChat, onOpenRecord, onCreateConversation, onSwitchConversation,
+  useSessions, useWorkspaces, renderSlot, onStartChat, onOpenRecord, onCreateConversation, onSwitchConversation,
   onRenameConversation, onDeleteConversation,
 }: ForensicsAnalysisPanelProps): ReactNode {
   // 左栏与中列必须对着同一条会话：主视图当前选中的那条（与 ui-session 的
@@ -336,6 +337,10 @@ export function ForensicsAnalysisPanel({
   // 本案对话列表：随会话目录变化重算（ids/byId 订阅触发重渲染），running
   // 徽章从 byId 快照读取；被归档/删除的条目自动消失（byId 查不到即过滤）。
   const sessionsById = useSessions(state => state.byId)
+  // 手机端建的会话挂在案件的宿主 Workspace 上、但没登记进本机 localStorage
+  // 清单。订阅 Workspace 快照，让手机端新建的会话能在列表里实时冒出来。
+  const workspaceItems = useWorkspaces(state => state.items)
+  const workspacesReady = useWorkspaces(state => state.phase === 'ready')
 
   // 案件 tick：切案走 iframe postMessage（bcp:open-case），bridge 的
   // getOpenCaseId() 是模块级快照，不触发 React 重渲染——面板挂载期间切案时
@@ -386,6 +391,19 @@ export function ForensicsAnalysisPanel({
      localStorage 不是响应式存储，本地列表被写入后必须自己 tick 一次，
      否则面板要等下一次会话目录变化才刷新。 */
   const [listVersion, setListVersion] = useState(0)
+
+  // 案件 Workspace 坐标缓存：手机端建的会话要能列出来，得先知道本案的
+  // Workspace 在宿主目录里的 id/path。本机没开过本案研判入口时缓存是空的，
+  // 这里补一次 /bcp/api/caseWorkspace；补完 tick 一下重算列表。
+  useEffect(() => {
+    if (caseHint === undefined || caseHint.length === 0) return
+    let alive = true
+    void ensureCaseWorkspaceCache(caseHint).then(() => {
+      if (alive) setListVersion(version => version + 1)
+    })
+    return () => { alive = false }
+  }, [caseHint])
+
   const [hoveredRow, setHoveredRow] = useState<string | undefined>(undefined)
   const [editingId, setEditingId] = useState<string | undefined>(undefined)
   const [draftTitle, setDraftTitle] = useState('')
@@ -480,6 +498,14 @@ export function ForensicsAnalysisPanel({
         .filter(item => item.sessionId !== primaryId)
         .filter(item => !draftVisible || item.sessionId !== draftId)
         .map(item => ({ ...item, primary: false })),
+      // 手机端等外部客户端建的会话：在案件 Workspace 里但本机清单未登记。
+      // 本机清单的 id 已在上一段加入，这里按 sessionIds 顺序补其余的。
+      ...workspaceCaseConversations(
+        caseHint, sessionsById, workspaceItems, workspacesReady,
+      )
+        .filter(item => item.sessionId !== primaryId)
+        .filter(item => !draftVisible || item.sessionId !== draftId)
+        .map(item => ({ ...item, primary: false })),
     ]
       .filter(item => sessionsById[item.sessionId as SessionId] !== undefined)
       .map(item => ({
@@ -489,7 +515,9 @@ export function ForensicsAnalysisPanel({
       }))
   },
   // listVersion 只为在本地列表写入后强制重算（它是 localStorage 的 tick）。
-  [caseHint, primaryId, draftId, sessionsById, listVersion]) as ConversationRow[]
+  // sessionsById/workspaceItems 变化驱动宿主侧会话（含手机端新建）实时出现。
+  [caseHint, primaryId, draftId, sessionsById, listVersion,
+    workspaceItems, workspacesReady]) as ConversationRow[]
 
   /** 真实会话条数（草稿行不计入计数徽标）。 */
   const savedCount = rows.filter(item => item.draft !== true).length
