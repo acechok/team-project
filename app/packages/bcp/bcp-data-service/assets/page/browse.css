@@ -1173,6 +1173,18 @@
   background: var(--dv-line-soft);
 }
 
+/* 单条消息兜底（browse.js msgsHtml）：字段异常的那一条单独标出，不伪装成
+   正常气泡——调查员要能分清「这条坏了」和「这条是空的」。 */
+.db-bubble-bad {
+  border: 1px dashed #c0392b;
+  background: rgba(192, 57, 43, .06);
+}
+.db-bubble-bad .db-gone {
+  display: block;
+  margin-top: 4px;
+  color: #c0392b;
+}
+
 /* 分页 */
 .db-pager {
   flex: none;

@@ -25,6 +25,35 @@
   const PAGE_SIZE = 20
   /** 聊天窗口每页消息数：火眼一屏约 40–60 条，100 条翻页更少。 */
   const CHAT_PAGE = 100
+
+  /**
+   * 聊天页大小的 URL 覆盖（`?limit=1000`）。
+   *
+   * 默认 CHAT_PAGE=100，深链/外调可以用 `?limit=` 指定。这里**不**夹到后端
+   * 上限 500：正是要让它把 1000 发出去，后端才会回报 `applied_limit/capped`，
+   * 页码条上的「单页上限 N 条」才有可达的触发路径（D6 的文案此前恒不可达：
+   * limit 硬编码 100 < 500，capped 永远 false）。非法值（非数字/0/负数/
+   * 超过 2000）回落默认，真正的封顶仍由后端 500 兜底。
+   * @returns 请求用的页大小。
+   */
+  function chatPageSize() {
+    const raw = params.get('limit')
+    if (raw === null) return CHAT_PAGE
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value < 1 || value > 2000) return CHAT_PAGE
+    return Math.floor(value)
+  }
+
+  /**
+   * 翻页时**实际**的步长：后端触顶值优先，其次 URL 覆盖值，最后默认 100。
+   *
+   * offset 与「第 X–Y 条」必须与它一致：`?limit=1000` 被后端夹到 500 后，
+   * 若还按 1000 算 offset，第 2 页会跳过 500 条。
+   * @returns 当前生效的页大小。
+   */
+  function chatPageEffective() {
+    return state.chatLimitCap > 0 ? state.chatLimitCap : chatPageSize()
+  }
   /** 树里每组模块默认露几行，其余收进「展开其余 N 个模块」。 */
   const GROUP_TOP = 4
 
@@ -92,6 +121,8 @@
     chatOffset: 0,
     chatLabel: '',
     chatLoading: false,
+    /** D6：后端单页上限被触发时的生效条数（0 = 未截断），页码条据此提示。 */
+    chatLimitCap: 0,
     chatSeq: 0,
     /** 树上展开的节点：`app:<code>`、`acc:<code>|<owner>`。 */
     open: {},
@@ -935,7 +966,26 @@
     })
   }
 
+  /**
+   * 点击分发（带兜底）：单个动作抛错不能把整页交互卡死。
+   *
+   * 之前 onClick 是裸函数——任何一次动作里抛错（比如某个会话的对话树字段
+   * 形态异常），这次点击就静默失效，后续 DOM 也不再更新，用户以为「点了没
+   * 反应 / 对话框没了」。这里就地接住，把原因 toast 出来，页面其余部分照常。
+   * @param event - 冒泡到 .db-app 的点击事件。
+   */
   function onClick(event) {
+    try {
+      return onClickInner(event)
+    } catch (error) {
+      console.error('[browse] 点击动作失败：', error)
+      const why = error instanceof Error ? error.message : String(error)
+      toast('操作失败：' + why + '（其余内容不受影响）')
+    }
+    return undefined
+  }
+
+  function onClickInner(event) {
     const target = event.target
     if (!(target instanceof Element)) return
     const action = target.closest('[data-act]')
@@ -1061,7 +1111,7 @@
       if (act === 'reload') {
         state.loadErr = ''
         if (state.chatPeer.length > 0) {
-          const page = Math.floor(state.chatOffset / CHAT_PAGE) + 1
+          const page = Math.floor(state.chatOffset / chatPageEffective()) + 1
           return void loadChatPage(Math.max(1, page))
         }
         renderMain()
@@ -1389,8 +1439,10 @@
       index.loaded = true
       index.retried = false
     } catch {
-      index.apps = []
-      // 失败不能静默：apps 置空后树上整个缺应用行，用户只会以为「数据丢了」。
+      // 失败不能静默：树上整个缺应用行时，用户只会以为「数据丢了」。这里
+      // **不清空**已有索引：清空只会把「微信」整支从树上摘掉——那正是用户口中
+      // 「聊天对话框忽然消失」的样子。保留旧索引 + 自动补拉一次（多为后端/
+      // 网络瞬时抖动），仍失败才提示手动刷新。
       // 先自动补拉一次（多为后端/网络瞬时抖动），仍失败才提示手动刷新。
       // 重试仅在当前检材仍在前台且尚未加载成功时发起，切走后不堆无效请求；
       // 重新进入该检材时 ensureChatIndex 会因 loaded=false 自然再拉。
@@ -2074,10 +2126,13 @@
     refreshDesc().catch(() => {})
   }
 
-  /** 取会话的一页消息（每页 100 条，时间正序）。`jumpId` 见 selectChat。 */
+  /** 取会话的一页消息（默认每页 100 条，`?limit=` 可覆盖；时间正序）。 */
   async function loadChatPage(page, jumpId) {
     if (state.chatPeer.length === 0) return
-    const limit = CHAT_PAGE
+    // 请求用「期望页大小」（URL 覆盖值），后端会把它夹到单页上限并回报
+    // applied_limit；翻页步长则用 chatPageEffective()，两者不同才不会跳条。
+    const limit = chatPageSize()
+    const step = chatPageEffective()
     const seq = ++state.chatSeq
     state.chatLoading = true
     renderChatMsgs()
@@ -2094,7 +2149,7 @@
         peer: state.chatPeer,
         owner: state.chatOwner,
         limit,
-        offset: Math.max(0, (page - 1) * limit),
+        offset: Math.max(0, (page - 1) * step),
         ...(state.chatMedia ? { media: state.chatMedia } : {}),
         ...(needCounts ? { mediaCounts: '1' } : {}),
         ...(jumpId ? { jumpId } : {}),
@@ -2119,6 +2174,9 @@
     state.chatMsgs = messages.length > 2000 ? messages.slice(messages.length - 2000) : messages
     state.chatTotal = Number(payload.total) || 0
     state.chatOffset = Number(payload.offset) || 0
+    // D6：后端单页上限（默认 500）生效时如实告知——以前 limit 被静默封顶，
+    // 翻页条上的「本页 N 条」和请求的 limit 对不上却没有任何解释。
+    state.chatLimitCap = payload.capped === true ? (Number(payload.applied_limit) || 0) : 0
     renderChatMsgs()
     const box = qs('#dbMsgs')
     const anchor = String(payload.anchor_id || jumpId || '')
@@ -2156,11 +2214,11 @@
 
   /** 会话窗口的页数。 */
   function chatPages() {
-    return Math.max(1, Math.ceil(state.chatTotal / CHAT_PAGE))
+    return Math.max(1, Math.ceil(state.chatTotal / chatPageEffective()))
   }
 
   function currentChatPage() {
-    return Math.min(chatPages(), Math.floor(state.chatOffset / CHAT_PAGE) + 1)
+    return Math.min(chatPages(), Math.floor(state.chatOffset / chatPageEffective()) + 1)
   }
 
   /** 当前会话对象（chatIndex 里按六元组定位，找不到返回 null）。 */
@@ -2260,16 +2318,17 @@
       + '</div>'
       + '<div class="db-chat-chips">' + bits.map((text) => '<span>' + esc(text) + '</span>').join('') + '</div>'
       + '<div class="db-chat-chips" id="dbMediaSlot">' + mediaCoverageHtml() + '</div>'
-      + '<div class="db-asr-slot" id="dbAsrSlot">' + asrBarHtml() + '</div>'
-      + '<div class="db-vid-slot" id="dbVidSlot">' + vidBarHtml() + '</div>'
+      // 检材级识别控制带（语音/画面/视频）已迁到案件信息页「检材信息」区。
+      // 聊天页只保留气泡级的单条「识别画面 / 分析内容」按钮，不再挤占原文顶栏；
+      // paintAsr/paintVid 因插槽不存在自然变为空操作，转写完成后的重载仍保留。
       + '</div>'
       + '</div>'
       // P1 媒体 Tab：全部/图片/语音/视频/文件/转账，计数来自物化列与按需缓存。
       + '<div class="db-medtabs" id="dbMediaTabs">' + mediaTabsHtml() + '</div>'
       + '<div class="db-sumpanel' + (state.sum && state.sum.open ? ' show' : '')
       + '" id="dbSumPanel">' + sumPanelInner() + '</div>'
-      + '<div class="db-msgs" id="dbMsgs">' + msgsHtml() + '</div>'
-      + chatPagerHtml()
+      + '<div class="db-msgs" id="dbMsgs">' + guardedHtml(msgsHtml, '消息区') + '</div>'
+      + guardedHtml(chatPagerHtml, '页码条')
       + '</div>'
   }
 
@@ -2548,7 +2607,7 @@
     scheduleAsr()
     if (wasRunning && !state.asrWasRunning) {
       // 转写刚结束：重载这一页，把新出的文字填进语音气泡。
-      const page = Math.floor(state.chatOffset / CHAT_PAGE) + 1
+      const page = Math.floor(state.chatOffset / chatPageEffective()) + 1
       await loadChatPage(Math.max(1, page))
       if (state.asr && Number(state.asr.voice_with_text) > 0) {
         toast('语音转写完成：' + fmtNum(Number(state.asr.voice_with_text)) + ' 条有文字')
@@ -2834,18 +2893,35 @@
     let lastDay = ''
     let lastSender = ''
     return state.chatMsgs.map((message) => {
-      const day = String(message.time || '').slice(0, 10)
-      const sep = day && day !== lastDay
-        ? '<div class="db-datesep"><span>' + esc(day) + '</span></div>'
-        : ''
-      if (day) lastDay = day
-      // 连续同一个人说话时不再重复昵称，跟真实聊天窗口一样只在切换时标一次。
-      // 系统提示（direction=notice）居中独占一行，并打断「同一人连发」的省略。
-      const sender = message.direction === 'notice' ? '\u0000notice'
-        : (message.direction === 'sent' ? '我' : (message.sender || message.sender_account || '未知'))
-      const showName = sender !== lastSender
-      lastSender = sender
-      return sep + bubbleHtml(message, showName)
+      // 单条兜底（2026-12-09）：一条消息的字段形态异常不能掀掉整个会话。
+      // 之前的写法是整页 `map(...).join('')`——任何一条抛错，整块消息区都
+      // 变成空白/停留在上一屏，用户看到的就是「对话框崩了」。这里按条隔离：
+      // 坏的那条画成可诊断的一行（带 record id，便于回查原文），其余照常。
+      try {
+        const day = String(message.time || '').slice(0, 10)
+        const sep = day && day !== lastDay
+          ? '<div class="db-datesep"><span>' + esc(day) + '</span></div>'
+          : ''
+        if (day) lastDay = day
+        // 连续同一个人说话时不再重复昵称，跟真实聊天窗口一样只在切换时标一次。
+        // 系统提示（direction=notice）居中独占一行，并打断「同一人连发」的省略。
+        const sender = message.direction === 'notice' ? '\u0000notice'
+          : (message.direction === 'sent' ? '我' : (message.sender || message.sender_account || '未知'))
+        const showName = sender !== lastSender
+        lastSender = sender
+        return sep + bubbleHtml(message, showName)
+      } catch (error) {
+        console.error('[browse] 单条消息渲染失败，已跳过（record=%s）：',
+          String((message && message.id) || ''), error)
+        const rid = String((message && message.id) || '')
+        const why = error instanceof Error ? error.message : String(error)
+        return '<div class="db-msg bad" data-record="' + esc(rid) + '"'
+          + ' title="' + esc('这条消息的字段形态异常，已跳过渲染：' + why + '\nrecord=' + rid) + '">'
+          + '<div class="db-msg-main"><div class="db-bubble db-bubble-bad">'
+          + '<span class="db-text">本条消息字段异常，已跳过渲染（其余消息不受影响）</span>'
+          + '<span class="db-gone">' + esc(why.slice(0, 80)) + '</span>'
+          + '</div></div></div>'
+      }
     }).join('')
   }
 
@@ -3099,9 +3175,9 @@
   /** 只换消息区（翻页时不重建标题栏）。 */
   function renderChatMsgs() {
     const box = qs('#dbMsgs')
-    if (box) box.innerHTML = msgsHtml()
+    if (box) box.innerHTML = guardedHtml(msgsHtml, '消息区')
     const pager = qs('.db-chat-pager')
-    if (pager) pager.outerHTML = chatPagerHtml()
+    if (pager) pager.outerHTML = guardedHtml(chatPagerHtml, '页码条')
   }
 
   /** 聊天页码：首/上一页/页码输入/下一页/末页。 */
@@ -3111,9 +3187,18 @@
     const prev = Math.max(1, page - 1)
     const next = Math.min(pages, page + 1)
     return '<div class="db-chat-pager">'
-      + '<span class="db-chat-sum">第 ' + fmtNum((page - 1) * CHAT_PAGE + 1) + '–'
-      + fmtNum(Math.min(page * CHAT_PAGE, state.chatTotal)) + ' 条 / 共 '
-      + '<b>' + fmtNum(state.chatTotal) + '</b> 条 · 按时间正序</span>'
+      // N1：页宽取 effective 值（URL 覆盖 / 后端 applied_limit），否则 limit=1000
+      // 被夹到 500 后「第 1–1000 条」与实际 500 条对不上。
+      + '<span class="db-chat-sum">第 ' + fmtNum((page - 1) * chatPageEffective() + 1) + '–'
+      + fmtNum(Math.min(page * chatPageEffective(), state.chatTotal)) + ' 条 / 共 '
+      + '<b>' + fmtNum(state.chatTotal) + '</b> 条 · 按时间正序'
+      // D6：请求的 limit 被后端上限截断时说明清楚（正常翻页 100 条/页永远不触发，
+      // 只有深链或外部调用带大 limit 才会看到）。
+      + (state.chatLimitCap > 0
+        ? ' · <span class="db-cap" title="服务端单页上限，超出部分请翻页">单页上限 '
+          + fmtNum(state.chatLimitCap) + ' 条</span>'
+        : '')
+      + '</span>'
       + '<button class="db-pg' + (page <= 1 ? ' off' : '') + '" type="button" data-act="cpage" data-page="1">首页</button>'
       + '<button class="db-pg' + (page <= 1 ? ' off' : '') + '" type="button" data-act="cpage" data-page="' + prev + '">上一页</button>'
       + '<span class="db-pgcur">' + page + ' / ' + pages + '</span>'
@@ -3243,7 +3328,9 @@
     const keep = (prevList && syncLayout.midKey === midKey) ? prevList.scrollTop : 0
     syncLayout.midKey = midKey
     mid.hidden = false
-    mid.innerHTML = renderMid()
+    // 中栏（会话/账号清单）单点兜底：它先于右区渲染，抛错会连带右区一起空白，
+    // 看起来就是「聊天对话框消失了」。降级成诊断块，右区照常画。
+    mid.innerHTML = guardedHtml(renderMid, '中栏会话清单')
     const list = qs('.db-mid-list', mid)
     if (list && keep > 0) list.scrollTop = keep
     bindMid(mid)
@@ -3450,7 +3537,48 @@
    * 整块重绘会把搜索框一起换掉，光标就丢了。
    * @param mode - `all` 整块重绘；`rows` 仅表格、页码与副标题。
    */
+  /**
+   * 渲染兜底（2026-12-09）：把「一段 HTML 的生成」和「一次 DOM 写入」分开，
+   * 生成失败就地换成一块可诊断的占位，而不是让异常冒到调用方。
+   *
+   * 为什么必须有这层：本页是 vanilla innerHTML 渲染，没有任何 React 式错误
+   * 边界。`renderMain` 一旦抛错，`syncLayout()` 已经把 .db-body 切成三栏、
+   * 中栏也重建过了，右区却停在半截——用户看到的就是「聊天窗口忽然没了」，
+   * 既没有报错也没有重试按钮，只能整页刷新（而刷新会把当前会话也丢掉）。
+   *
+   * @param build - 返回 HTML 字符串的构造函数。
+   * @param label - 出错文案里的区域名（「消息区」「中栏会话清单」…）。
+   * @returns HTML；失败时是可读的诊断块 + 重试按钮。
+   */
+  function guardedHtml(build, label) {
+    try {
+      return build()
+    } catch (error) {
+      console.error('[browse] ' + label + ' 渲染失败，已就地降级：', error)
+      const reason = error instanceof Error ? error.message : String(error)
+      return '<div class="db-msgs-tip db-err">'
+        + '<div>' + esc(label) + '渲染失败（数据异常，不是没数据）：' + esc(reason) + '</div>'
+        + '<button class="db-retry" type="button" data-act="reload">重试</button></div>'
+    }
+  }
+
   function renderMain(mode) {
+    const host = qs('#dbMain')
+    if (!host) return
+    try {
+      paintMain(mode)
+    } catch (error) {
+      // 兜到最外层：paintMain 抛错时右区可能已经是半成品，这里整块替换成
+      // 诊断块——「看得见为什么坏」远好过「一块空白」。
+      console.error('[browse] 主区渲染失败：', error)
+      const reason = error instanceof Error ? error.message : String(error)
+      host.innerHTML = '<div class="db-msgs-tip db-err">'
+        + '<div>主区渲染失败（数据异常，不是数据丢失）：' + esc(reason) + '</div>'
+        + '<button class="db-retry" type="button" data-act="reload">重试</button></div>'
+    }
+  }
+
+  function paintMain(mode) {
     const host = qs('#dbMain')
     if (!host) return
     const module = currentModule()
@@ -3467,10 +3595,14 @@
     if (state.chatApp.length > 0) {
       syncLayout()
       if (state.chatPeer.length > 0) {
-        host.innerHTML = renderChat()
+        // 单会话渲染整块保护：标题/媒体条/摘要浮层/消息区任一环抛错，都只
+        // 降级成一块诊断 + 重试，不会把已经画好的三栏留在半截。
+        host.innerHTML = guardedHtml(renderChat, '聊天窗口')
         return
       }
-      host.innerHTML = state.chatOwner.length > 0 ? accountPaneHtml() : appPaneHtml()
+      host.innerHTML = state.chatOwner.length > 0
+        ? guardedHtml(accountPaneHtml, '账号概览')
+        : guardedHtml(appPaneHtml, '应用概览')
       return
     }
     syncLayout()
@@ -3863,11 +3995,59 @@
 
   /* ── 启动 ─────────────────────────────────────────────────────────────── */
 
+  /**
+   * 全局故障钩子（2026-12-09）：未捕获异常 / 未处理的 Promise 拒绝必须留痕。
+   *
+   * 本页大量交互是 `void asyncFn()` 触发的事件委托——异步步骤抛错不会冒到
+   * onClick，只会变成一条 unhandledrejection：控制台之外没有任何痕迹，界面
+   * 也不再更新，看起来就是「点了没反应」「聊天窗口忽然没了」。这里至少把
+   * 原因摆到界面上（限流到 6 秒一次，避免一次连锁失败刷屏）。
+   */
+  function installFaultHooks() {
+    if (installFaultHooks.done) return
+    installFaultHooks.done = true
+    let lastAt = 0
+    const report = (tag, detail) => {
+      const now = Date.now()
+      if (now - lastAt < 6000) return
+      lastAt = now
+      const why = String(detail && detail.message || detail || '未知错误')
+      toast('界面出错（' + tag + '）：' + why.slice(0, 120) + ' — 已跳过这一步，可重试')
+    }
+    window.addEventListener('error', (event) => {
+      report('脚本异常', event.error || event.message)
+    })
+    window.addEventListener('unhandledrejection', (event) => {
+      report('异步操作', event.reason)
+    })
+  }
+
+  /**
+   * 首绘失败兜底：bootDataInner 抛错时页面骨架可能只画了一半，宿主 iframe
+   * 里就是一块白/半空白，刷新前一直如此。这里把原因画出来并给重试入口——
+   * 「能点重试」比「消失」强得多。
+   * @param error - 首绘抛出的异常。
+   */
+  function renderBootFailure(error) {
+    console.error('[browse] 数据页首绘失败：', error)
+    const why = error instanceof Error ? error.message : String(error)
+    const host = document.getElementById('app')
+    if (!host) return
+    host.innerHTML = '<div class="db-app"><div class="db-empty" style="padding:40px;line-height:1.9">'
+      + '<b>数据页加载失败：</b>' + esc(why)
+      + '<br>这通常是一次查询失败（库忙锁 / 会话过期 / 数据异常），不是数据丢失。'
+      + '<br><button class="ck-btn" type="button" onclick="location.reload()">刷新重试</button>'
+      + '</div></div>'
+  }
+
   async function bootData() {
+    installFaultHooks()
     // 数据首绘完成（任何 return 路径，含空态/记录跳转/模块还原）：宿主撤
     // 骨架的唯一信号（§4.3 bcp:ready）。try/finally 保证提前 return 也发。
     try {
       await bootDataInner()
+    } catch (error) {
+      renderBootFailure(error)
     } finally {
       if (window.BcpRouter) window.BcpRouter.notifyReady()
     }
@@ -3956,7 +4136,7 @@
         // 切模块前的页码：同一会话才还原，换会话就从头看。
         const keep = snap && !explicit && snap.chatPeer === state.chatPeer
           && snap.chatApp === state.chatApp && (snap.chatOwner || '') === (state.chatOwner || '')
-          ? Math.floor((Number(snap.chatOffset) || 0) / CHAT_PAGE) + 1
+          ? Math.floor((Number(snap.chatOffset) || 0) / chatPageEffective()) + 1
           : 1
         await selectChat(state.taskId, state.chatApp, state.chatOwner, state.chatKind,
           state.moduleCode, state.chatPeer, '', keep)

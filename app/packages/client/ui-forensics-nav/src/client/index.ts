@@ -1391,15 +1391,23 @@ export function apply(ctx: ClientContext): void {
     const sessionId = props.useSessions(
       state => state.ids.find(id => (state.byId[id]?.retainedBy.mainView ?? 0) > 0),
     )
-    return createElement(GraphPanel, {
-      sessionId: sessionId === undefined ? undefined : String(sessionId),
+    return createElement(FaRenderGuard, {
+      children: createElement(GraphPanel, {
+        sessionId: sessionId === undefined ? undefined : String(sessionId),
+      }),
     })
   }))
+  // 证据中心 = 数据浏览（含微信/抖音聊天窗）的宿主面板。**必须包 FaRenderGuard**：
+  // 宿主 slot 渲染器一旦遇到 entry 抛错就会把它从格子里摘掉，但注册记录还在——
+  // 「侧栏高亮、中间空白」，刷新前不会自己回来。这是用户报的「聊天对话框崩溃
+  // 消失」的宿主层成因，与「AI 分析」面板当初同一个坑（见 FaRenderGuard 注释）。
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
     key: PANEL_EVIDENCE_CENTER,
     locale: NS,
-  }, EvidenceCenterPanel))
+  }, (props: PropsRuntime<'root'> & PropsLocale<typeof NS>) => createElement(FaRenderGuard, {
+    children: createElement(EvidenceCenterPanel, props),
+  })))
   // 报告页和「AI 分析」「图谱」共用同一份勾选范围：研判到哪几份检材，
   // 报告就汇总哪几份（会话绑定优先，无会话时退回最近打开案件）。
   ctx.slots.inject('main', () => ctx.slots.register({
@@ -1410,8 +1418,11 @@ export function apply(ctx: ClientContext): void {
     const sessionId = props.useSessions(
       state => state.ids.find(id => (state.byId[id]?.retainedBy.mainView ?? 0) > 0),
     )
-    return createElement(ReportPanel, {
-      sessionId: sessionId === undefined ? undefined : String(sessionId),
+    // 同上：报表页也是一次渲染异常就会被宿主摘掉的 entry，包一层渲染守卫。
+    return createElement(FaRenderGuard, {
+      children: createElement(ReportPanel, {
+        sessionId: sessionId === undefined ? undefined : String(sessionId),
+      }),
     })
   }))
   // 管理员模块（2026-11-01 用户建议）：用户管理 + 模型配置从弹窗升级为

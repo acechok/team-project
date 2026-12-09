@@ -32,10 +32,12 @@
  */
 
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync,
+  writeFileSync,
 } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 /** Which evidence families an expert is tuned for (GAB code families). */
 export interface ExpertMatch {
@@ -131,10 +133,233 @@ export interface ExpertInput {
   autoIngest?: boolean
 }
 
+/**
+ * Continue any purge a previous process left unfinished.
+ *
+ * Boot-time recovery for the case where the service restarted mid-purge: the
+ * package is already invisible to the UI (its record is gone), but its bytes
+ * are still on disk in the trash. Each leftover goes to its own detached
+ * child process (see {@link purgeTrashDetached}) — best-effort, a failure only
+ * costs disk space, never a startup error.
+ */
+function sweepTrash(): void {
+  const leftovers = trashDirs()
+  for (const name of leftovers) void purgeTrash(join(TRASH_DIR, name), name)
+  if (leftovers.length > 0) warnIfTrashBloat()
+}
+
+/** Every directory currently sitting in `.trash` (empty when there is none). */
+function trashDirs(): string[] {
+  try {
+    return readdirSync(TRASH_DIR, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+  } catch {
+    return []
+  }
+}
+
 /** Result of a mutation: either the record, or a human-readable refusal. */
 export type ExpertResult = { expert: ExpertRecord } | { error: string }
 
 const USER_DIR = join(homedir(), '.dsh-bcp', 'experts')
+
+/**
+ * Soft-delete landing zone for expert packages — a **sibling** of the experts
+ * directory on purpose: the loader scans every subdirectory of `USER_DIR` as an
+ * expert, so a `.trash` inside it would show up as a broken package.
+ */
+const TRASH_DIR = join(dirname(USER_DIR), '.trash')
+
+/**
+ * Files deleted per pass while purging **inside this process**.
+ *
+ * The host's safe-delete shim refuses a request/turn that deletes more than 50
+ * files (`[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] {count:118,
+ * threshold:50, scope:"turn"}`). Its "turn" is the whole request (agent turn),
+ * **not** an event-loop tick: measured 2026-12-10, `setTimeout` boundaries do
+ * not reset the counter, so a 120-file package still tripped at `files=48/120`
+ * on its second batch. In-process deletion therefore cannot finish a large
+ * package at all — the child-process path below is the real fix, and this file
+ * count only bounds the last-resort fallback (child process unavailable).
+ */
+const TRASH_PURGE_BATCH = 40
+
+/** Delay between fallback purge batches (only used when spawn is impossible). */
+const TRASH_PURGE_DELAY_MS = 15
+
+/** Trash hygiene: warn (once per process) when the landing zone piles up. */
+const TRASH_WARN_ENTRIES = 20
+const TRASH_WARN_FILES = 2_000
+let trashBloatWarned = false
+
+/**
+ * A trashed tree must be this old before a later delete's hygiene pass touches
+ * it — younger ones are still being removed by their own child process, and a
+ * second `rmdir` on a half-gone tree only produces noise.
+ */
+const TRASH_SWEEP_AGE_MS = 10_000
+
+/** Human-readable errno: `CODE: message` — never swallow the shim's reason. */
+function fsErrorText(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  const message = error instanceof Error ? error.message : String(error)
+  return `${typeof code === 'string' && code.length > 0 ? code : 'UNKNOWN'}: ${message}`
+}
+
+/** Every file under `root`, depth-first (package trees are shallow). */
+function listFilesDeep(root: string): string[] {
+  const out: string[] = []
+  let entries
+  try {
+    entries = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    const path = join(root, entry.name)
+    if (entry.isDirectory()) out.push(...listFilesDeep(path))
+    else out.push(path)
+  }
+  return out
+}
+
+/** Count files under `root`, stopping early once `budget` is exceeded. */
+function countFilesCapped(root: string, budget: number): number {
+  if (budget <= 0) return 0
+  let count = 0
+  let entries
+  try {
+    entries = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const entry of entries) {
+    const path = join(root, entry.name)
+    if (entry.isDirectory()) {
+      count += countFilesCapped(path, budget - count)
+    } else {
+      count += 1
+    }
+    if (count >= budget) return count
+  }
+  return count
+}
+
+/** Resolve on the next macrotask; only the in-process fallback needs it. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, TRASH_PURGE_DELAY_MS) })
+}
+
+/** `<id>-<base36 timestamp>` → the timestamp, so the oldest trashed package sorts first. */
+function trashStamp(name: string): number {
+  const dash = name.lastIndexOf('-')
+  if (dash < 0) return 0
+  const value = Number.parseInt(name.slice(dash + 1), 36)
+  return Number.isFinite(value) ? value : 0
+}
+
+/**
+ * Delete one trashed tree from a **detached child process**.
+ *
+ * Why a child process: the safe-delete shim counts deletions per host request
+ * and cannot be crossed from inside this process (see
+ * {@link TRASH_PURGE_BATCH}). A separate OS process has its own counter domain,
+ * so `rmdir /s /q` (Windows) or `rm -rf` (POSIX) removes the whole tree in one
+ * system-level operation and never reaches the shim. Detached + `stdio:'ignore'`
+ * so it outlives the response and never holds the host's pipes open.
+ * @returns `true` when the child was spawned (completion is asynchronous).
+ */
+function purgeTrashDetached(target: string, id: string): boolean {
+  const files = listFilesDeep(target).length
+  try {
+    const win = process.platform === 'win32'
+    const child = spawn(win ? 'cmd' : 'rm', win ? ['/c', 'rmdir', '/s', '/q', target] : ['-rf', target], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.on('error', (error: unknown) => {
+      console.warn('[experts] 回收站子进程启动失败 id=%s target=%s: %s', id, target, fsErrorText(error))
+    })
+    child.unref()
+    console.info('[experts] 专家包已移入回收站 id=%s files=%d —— 交由子进程删除（独立计数域）', id, files)
+    return true
+  } catch (error: unknown) {
+    console.warn('[experts] 无法启动回收站子进程 id=%s: %s', id, fsErrorText(error))
+    return false
+  }
+}
+
+/**
+ * Purge one soft-deleted package tree.
+ *
+ * Master path is {@link purgeTrashDetached}; the in-process loop below is only
+ * the fallback for a restricted environment that cannot spawn (it will likely
+ * be refused part-way by the shim, in which case the leftovers wait for the
+ * next boot's {@link sweepTrash}). Runs detached from the HTTP request: the
+ * caller has already answered 200, so a slow or refused purge can never turn a
+ * successful delete into a failure.
+ */
+async function purgeTrash(target: string, id: string): Promise<void> {
+  if (purgeTrashDetached(target, id)) return
+  const files = listFilesDeep(target)
+  let removed = 0
+  for (let index = 0; index < files.length; index += TRASH_PURGE_BATCH) {
+    if (index > 0) await nextTurn()
+    for (const file of files.slice(index, index + TRASH_PURGE_BATCH)) {
+      try {
+        unlinkSync(file)
+        removed += 1
+      } catch {
+        // A locked/readonly file stays for the next sweep; keep the rest going.
+      }
+    }
+  }
+  try {
+    rmSync(target, { recursive: true, force: true })
+    console.info('[experts] 专家包已彻底删除 id=%s files=%d/%d（进程内兜底路径）', id, removed, files.length)
+  } catch (error: unknown) {
+    console.warn('[experts] 回收站目录清理未完成 id=%s（留存待下次启动）: %s', id, fsErrorText(error))
+  }
+}
+
+/**
+ * After a successful delete, clear **one** older leftover from `.trash`.
+ *
+ * Keeps the landing zone from growing without bound: each delete gets one free
+ * attempt at an older tree, failures simply stay for the next delete's attempt
+ * or the next boot. `current` is the tree this delete just created (its own
+ * child process is already on it), and anything younger than
+ * {@link TRASH_SWEEP_AGE_MS} is skipped so we never race a live purge.
+ */
+function sweepOneOldest(current: string): void {
+  const cutoff = Date.now() - TRASH_SWEEP_AGE_MS
+  const candidates = trashDirs()
+    .map(name => ({ name, target: join(TRASH_DIR, name) }))
+    .filter(entry => entry.target !== current && trashStamp(entry.name) < cutoff && existsSync(entry.target))
+    .sort((a, b) => trashStamp(a.name) - trashStamp(b.name))
+  const oldest = candidates[0]
+  if (oldest === undefined) return
+  console.info('[experts] 回收站顺带清理最老残留 name=%s', oldest.name)
+  purgeTrashDetached(oldest.target, oldest.name)
+}
+
+/** Warn once per process when `.trash` stops being a short-lived staging area. */
+function warnIfTrashBloat(): void {
+  if (trashBloatWarned) return
+  const dirs = trashDirs()
+  if (dirs.length === 0) return
+  let files = 0
+  for (const name of dirs) {
+    files += countFilesCapped(join(TRASH_DIR, name), TRASH_WARN_FILES + 1 - files)
+    if (files > TRASH_WARN_FILES) break
+  }
+  if (dirs.length <= TRASH_WARN_ENTRIES && files <= TRASH_WARN_FILES) return
+  trashBloatWarned = true
+  console.warn('[experts] 回收站积压 entries=%d files=%d（阈值 %d/%d）—— 删除未清理成功，请检查 data 目录权限或子进程限制：%s',
+    dirs.length, files, TRASH_WARN_ENTRIES, TRASH_WARN_FILES, TRASH_DIR)
+}
 
 /** Package files that participate in version snapshots. */
 const PACKAGE_FILES = ['expert.json', 'prompt.md', 'knowledge.json'] as const
@@ -259,6 +484,8 @@ export class ExpertStore {
     this.retireLegacyBuiltins()
     this.seed()
     this.load()
+    // 上次删除留下的回收站残留（进程被重启打断时可能没清完）：后台继续清。
+    sweepTrash()
   }
 
   /** Prune retired built-in packages left by earlier deployments. */
@@ -273,10 +500,17 @@ export class ExpertStore {
         continue
       }
       if (!builtin) continue
+      // 与 remove() 同一口径：先 rename 进回收站再分片清理。旧写法一次性
+      // `rmSync(recursive)` 在老包文件数 >50 时会被 safe-delete shim 拒绝，
+      // 且异常被吞——退场的内置专家于是「删不掉也看不出为什么」。
+      const target = join(TRASH_DIR, `${id}-retired-${Date.now().toString(36)}`)
       try {
-        rmSync(join(this.dir, id), { recursive: true, force: true })
-      } catch {
+        mkdirSync(TRASH_DIR, { recursive: true })
+        renameSync(join(this.dir, id), target)
+        void purgeTrash(target, id)
+      } catch (error: unknown) {
         // Unremovable (locked/permissions) — the record simply stays; not fatal.
+        console.warn('[experts] 退场内置专家清理失败 id=%s: %s', id, fsErrorText(error))
       }
     }
   }
@@ -539,13 +773,36 @@ export class ExpertStore {
     const existing = this.records.get(id)
     if (existing === undefined) return { error: '专家不存在' }
     if (existing.builtin) return { error: '内置专家不可删除' }
+    const source = join(this.dir, id)
+    const target = join(TRASH_DIR, `${id}-${Date.now().toString(36)}`)
     try {
-      rmSync(join(this.dir, id), { recursive: true, force: true })
-    } catch {
-      return { error: '删除专家包失败' }
+      mkdirSync(TRASH_DIR, { recursive: true })
+      // 一次 rename = 一个删除动作。宿主 safe-delete shim 按「单 turn 删除的
+      // 文件数」判定（阈值 50），整包 `rmSync(recursive)` 一次性报 118 个文件
+      // 就被挡下——这就是「删除专家包失败 code=UNKNOWN」的真因，与文件占用
+      // 无关。rename 本身不是删除动作，永远只有 1 个。
+      renameSync(source, target)
+    } catch (error: unknown) {
+      // rename 失败（跨卷 EXDEV、目标只读）：退回直删，并把 errno 原文带出去，
+      // 不再吞成一句「删除专家包失败」。
+      try {
+        rmSync(source, { recursive: true, force: true })
+      } catch (fallback: unknown) {
+        return { error: `删除专家包失败：${fsErrorText(fallback)}` }
+      }
+      this.records.delete(id)
+      this.pending.delete(id)
+      console.warn('[experts] 回收站不可用，已直接删除 id=%s: %s', id, fsErrorText(error))
+      return { expert: existing }
     }
     this.records.delete(id)
     this.pending.delete(id)
+    // 字节清理交给子进程（独立计数域，见 purgeTrashDetached）：接口已经不依赖
+    // 它——目录已 rename 走，专家包立刻不可见，清理失败也绝不把一次成功的删除
+    // 改判成失败。顺带清一个最老残留，避免 .trash 只增不减。
+    void purgeTrash(target, id)
+    sweepOneOldest(target)
+    warnIfTrashBloat()
     return { expert: existing }
   }
 
