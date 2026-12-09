@@ -17,6 +17,9 @@
   // 阶段二路径化：caseId 从路径段来（/bcp/cases/<id>/data）；query ?case= 仅作
   // 缓存旧页安全网兜底（§2.1，router.js caseIdFromPath 与服务端正则同构）。
   const routeCaseId = window.BcpRouter ? window.BcpRouter.caseIdFromPath(location.pathname) : ''
+  // 旧布局回退开关（设计稿 §5.3）：?layout=legacy 保留原「五族 × 模块平铺」树
+  // 渲染 3 个月，供对比验证与异常回退；默认走 P0 精简目录树。
+  const LEGACY = params.get('layout') === 'legacy'
 
   /** 每页记录数：与效果图一致（第 1–20 条）。 */
   const PAGE_SIZE = 20
@@ -72,6 +75,17 @@
     chatOwner: params.get('owner') || '',
     chatPeer: params.get('peer') || '',
     chatKind: params.get('kind') || '',
+    /**
+     * P1 媒体 Tab：当前会话的消息类型过滤（image|voice|video|file|transfer），
+     * 空串 = 全部。深链 `&media=voice` 可直达；syncUrl 一起进 URL。
+     */
+    chatMedia: params.get('media') || '',
+    /** P1 中栏 kind 分组标签：'' = 全部 | private | group | dm（私信）。会话态，不进 URL。 */
+    chatTab: '',
+    /** P1 中栏「搜索会话」关键词（客户端过滤，不回库）。 */
+    convQuery: '',
+    /** P1 会话级 [文件]/[转账类] 计数缓存：key = sumKey()（与聊天窗摘要同一键）。 */
+    chatMediaCounts: {},
     /** 当前会话的一页消息。 */
     chatMsgs: [],
     chatTotal: 0,
@@ -79,7 +93,7 @@
     chatLabel: '',
     chatLoading: false,
     chatSeq: 0,
-    /** 树上展开的节点：`app:<code>`、`acc:<code>|<owner>`、`grp:<code>|<owner>|<kind>`。 */
+    /** 树上展开的节点：`app:<code>`、`acc:<code>|<owner>`。 */
     open: {},
     /** 组下已「展开更多」的会话数。 */
     convLimit: {},
@@ -149,6 +163,36 @@
   const fmtNum = (value) => {
     const n = Number(value)
     return Number.isFinite(n) ? n.toLocaleString('zh-CN') : '0'
+  }
+
+  /* ── P0 精简目录（设计稿 §3.2）：7 数据域 + 应用语义组 ───────────────────
+   * social/posts 属应用语义，V1 不按应用拆分（§4 收窄口径），与数据域同级平铺；
+   * 聊天码由应用节点呈现，索引没加载/无会话时兜底进「聊天记录」组。
+   * key 与后端 _MODULE_CATALOG 的 domain/type 一一对应。 */
+  const CATALOG_LABEL = {
+    chat: '聊天记录',
+    social: '账号与关系',
+    posts: '动态内容',
+    comm: '通讯',
+    location: '位置与出行',
+    payment: '交易与支付',
+    media: '媒体与文件',
+    web: '上网痕迹',
+    device: '应用与设备',
+    other: '其他',
+  }
+  const CATALOG_ORDER = ['chat', 'social', 'posts', 'comm', 'location', 'payment', 'media', 'web', 'device', 'other']
+  /** 分组图标配色：复用旧族配色变量，新域映射到最接近的旧族，不加新样式。 */
+  const CATALOG_TONE = {
+    chat: 'chat', social: 'basic', posts: 'basic', comm: 'basic', location: 'basic',
+    payment: 'ecommerce', media: 'basic', web: 'browser', device: 'basic', other: 'other',
+  }
+
+  /** 树内计数缩写：≥10 万写成 19.4万，全量数字放 title（设计稿 §5.1）。 */
+  function shortCount(value) {
+    const n = Number(value) || 0
+    if (n < 100000) return fmtNum(n)
+    return String(Math.round(n / 1000) / 10).replace(/\.0$/, '') + '万'
   }
 
   const svg = (body, size) => '<svg viewBox="0 0 24 24" width="' + (size || 16) + '" height="' + (size || 16)
@@ -467,6 +511,7 @@
     state.chatOwner = ''
     state.chatPeer = ''
     state.chatKind = ''
+    state.chatMedia = ''
     state.view = 'records'
     state.query = ''
     state.offset = (page || 0) * PAGE_SIZE
@@ -536,11 +581,13 @@
     next.delete('view')
     next.delete('case')
     if (state.taskId.length > 0) next.set('task', state.taskId)
+    else next.delete('task')
     if (state.moduleCode.length > 0) next.set('module', state.moduleCode)
     else next.delete('module')
     // 聊天定位：应用 / 账号 / 类型 / 会话，刷新后回到同一个聊天窗口。
     const chatKeys = [['app', state.chatApp], ['owner', state.chatOwner],
-      ['kind', state.chatKind], ['peer', state.chatPeer]]
+      ['kind', state.chatKind], ['peer', state.chatPeer],
+      ['media', state.chatMedia]]
     for (const [key, value] of chatKeys) {
       if (value && value.length > 0) next.set(key, value)
       else next.delete(key)
@@ -572,6 +619,7 @@
       chatOwner: state.chatOwner,
       chatPeer: state.chatPeer,
       chatKind: state.chatKind,
+      chatMedia: state.chatMedia,
       offset: state.offset,
       chatOffset: state.chatOffset,
       ovFolded: state.ovFolded,
@@ -606,6 +654,7 @@
     state.chatOwner = text(snap.chatOwner)
     state.chatPeer = text(snap.chatPeer)
     state.chatKind = text(snap.chatKind)
+    state.chatMedia = text(snap.chatMedia)
     state.offset = Math.max(0, Number(snap.offset) || 0)
     state.chatOffset = Math.max(0, Number(snap.chatOffset) || 0)
     state.ovFolded = snap.ovFolded === true
@@ -666,6 +715,11 @@
     }
     const moduleCode = (hit && hit.module_code) || state.moduleCode || params.get('module') || ''
     if (moduleCode.length > 0) await selectModule(state.taskId, moduleCode, 0)
+    else {
+      // 记录定位失败（如 id 失效）也要把树/主区画出来，不能只剩一只抽屉。
+      renderTree()
+      renderMain()
+    }
     await openRecord(rid)
     return true
   }
@@ -695,6 +749,9 @@
       + '</div>'
       + '<div class="db-body">'
       + '<aside class="db-tree" id="dbTree"></aside>'
+      // P1 聊天三栏的中栏：默认 hidden（非聊天场景一律两栏，DOM 也不渲染内容），
+      // 进入聊天上下文时由 renderMain 置 show 并填充（会话/账号列表）。
+      + '<aside class="db-mid" id="dbMid" hidden></aside>'
       + '<main class="db-main" id="dbMain"></main>'
       + '</div>'
       + '<div class="db-drawer" id="dbDrawer"></div>'
@@ -913,32 +970,42 @@
       }
       if (act === 'cappfold') {
         // 点应用行的箭头（caret）：只切换这一支的展开/收起，不改选中项。
-        // 与 capp（点整行 = 展开并选中）分开，箭头可独立折叠已展开的应用。
+        // 整行（capp）也是同一套切换口径，箭头只是更小的命中区。
         const key = 'app:' + (action.getAttribute('data-app') || '')
         state.open[key] = !state.open[key]
         return void renderTree()
       }
+      if (act === 'catgrp') {
+        // 数据域/应用语义组节点：点整行只切换展开/收起，组内模块行才是入口。
+        // 以渲染出的展开态（classList）为基准翻转：组可能仅因「选中项在组内」
+        // 而默认展开（state.open 未记录），按存储值翻转会与视觉相反。
+        const key = action.getAttribute('data-key') || ''
+        const opening = !action.classList.contains('open')
+        state.open[key] = opening
+        return void renderTree()
+      }
       if (act === 'capp') {
-        // 点应用行其余部分 = 展开并选中它（树只留一条路径，所以这里不做收起）。
-        return void selectApp(action.getAttribute('data-task'), action.getAttribute('data-app') || '')
+        // 点应用行整行 = 切换展开/收起：收起只收树、不动选中项；展开顺带选中
+        // 它。与箭头（cappfold）同一交互口径，整行都是命中区。
+        const code = action.getAttribute('data-app') || ''
+        const key = 'app:' + code
+        const opening = !state.open[key]
+        state.open[key] = opening
+        if (opening) return void selectApp(action.getAttribute('data-task'), code)
+        return void renderTree()
       }
       if (act === 'cacc') {
-        const code = action.getAttribute('data-app') || ''
-        const owner = action.getAttribute('data-owner') || ''
-        const key = 'acc:' + code + '|' + owner
-        state.open[key] = !state.open[key]
-        return void selectAccount(action.getAttribute('data-task'), code, owner)
-      }
-      if (act === 'cgrp') {
-        const key = 'grp:' + (action.getAttribute('data-app') || '') + '|'
-          + (action.getAttribute('data-owner') || '') + '|' + (action.getAttribute('data-kind') || '')
-        state.open[key] = !state.open[key]
-        return renderTree()
+        // 账号行：树与中栏账号清单共用。好友/群会话清单已收进中栏，这里只选中。
+        return void selectAccount(action.getAttribute('data-task'), action.getAttribute('data-app') || '',
+          action.getAttribute('data-owner') || '')
       }
       if (act === 'cmore') {
+        // 中栏会话清单的「展开其余」：只换列表，不动树。
         const key = action.getAttribute('data-key') || ''
         state.convLimit[key] = (Number(state.convLimit[key]) || 40) + 120
-        return renderTree()
+        const listEl = qs('#dbMidList')
+        if (listEl) listEl.innerHTML = midConvRowsHtml()
+        return
       }
       if (act === 'cchat') {
         return void selectChat(
@@ -959,6 +1026,31 @@
           action.getAttribute('data-module'),
           action.getAttribute('data-peer'),
         )
+      }
+      if (act === 'cconv') {
+        // P1 中栏会话行：与树上点会话同一入口（selectChat），三栏保持不动。
+        return void selectChat(
+          action.getAttribute('data-task'),
+          action.getAttribute('data-app'),
+          action.getAttribute('data-owner'),
+          action.getAttribute('data-kind'),
+          action.getAttribute('data-module'),
+          action.getAttribute('data-peer'),
+        )
+      }
+      if (act === 'mtab') {
+        // P1 中栏 kind 分组标签：私聊/群聊/私信/全部，客户端过滤当前列表。
+        state.chatTab = action.getAttribute('data-tab') || ''
+        return void syncLayout()
+      }
+      if (act === 'mediatab') {
+        // P1 媒体 Tab：切类型过滤重拉第一页；Tab 条与 URL 即时同步。
+        const media = action.getAttribute('data-media') || ''
+        if (media === state.chatMedia) return
+        state.chatMedia = media
+        renderMediaTabs()
+        syncUrl()
+        return void loadChatPage(1)
       }
       if (act === 'cpage') {
         const page = Number(action.getAttribute('data-page'))
@@ -994,8 +1086,20 @@
           String(action.getAttribute('data-kind') || 'image'))
       }
       if (act === 'more') {
+        // 任务级「展开其余 N 个模块」语义固定为露出全部隐藏模块：showAll 只对
+        // 已展开的组生效，且收起的组整组计入 hidden——仅翻转 showAll 在「全部
+        // 组收着」或「展开过又逐组收起」的场景都会让渲染毫无变化（死按钮）。
         const taskId = action.getAttribute('data-task')
-        state.showAll[taskId] = !state.showAll[taskId]
+        state.showAll[taskId] = true
+        for (const item of (state.modules[taskId] || [])) {
+          state.open['dom:' + catalogGroupKey(item)] = true
+        }
+        return renderTree()
+      }
+      if (act === 'less') {
+        // 「收起模块」只把各组退回每组前 GROUP_TOP 行，不收组本身。
+        const taskId = action.getAttribute('data-task')
+        state.showAll[taskId] = false
         return renderTree()
       }
       if (act === 'page') {
@@ -1195,10 +1299,43 @@
       // 模块列表同理：前 8 份之外的包还没预取，展开这一刻才查（查到了要重绘，
       // 否则展开的子树仍是空的）。
       void ensureModules(taskId).then((fetched) => { if (fetched) renderTree() })
+      return
     }
+    // 收起检材 = 子树整体隐藏：正在看的模块/会话若属于它，中栏与右区一并清空，
+    // 不留「树上已经看不到出处」的残留内容。
+    if (state.taskId === taskId) clearTaskView()
   }
 
-  /* ── 聊天三维导航：应用 → 账号 → 好友 / 群 ──────────────────────────── */
+  /** 清掉当前检材的选中视图：中栏与右区回到空态，URL/快照同步收掉定位参数。 */
+  function clearTaskView() {
+    state.taskId = ''
+    state.moduleCode = ''
+    state.view = 'records'
+    state.orphan = ''
+    state.chatApp = ''
+    state.chatOwner = ''
+    state.chatPeer = ''
+    state.chatKind = ''
+    state.chatMedia = ''
+    state.chatTab = ''
+    state.convQuery = ''
+    state.chatMsgs = []
+    state.chatTotal = 0
+    state.chatOffset = 0
+    state.chatLabel = ''
+    state.offset = 0
+    state.total = 0
+    state.rows = []
+    state.loadErr = ''
+    const pickLabel = qs('#dbPickLabel')
+    if (pickLabel) pickLabel.textContent = '请选择 / 输入持有人、检材'
+    const pickBtn = qs('#dbPickBtn')
+    if (pickBtn) pickBtn.classList.remove('filled')
+    syncUrl()
+    renderMain()
+  }
+
+  /* ── 聊天导航：应用 → 账号（会话清单在中栏） ─────────────────────────── */
 
   /** 聊天应用配色：一眼分辨微信/QQ/快手/抖音，取不到就按码散列到一个中性色。 */
   const APP_TONE = {
@@ -1231,7 +1368,7 @@
    */
   function chatIndexOf(taskId) {
     if (!state.chatIndex[taskId]) {
-      state.chatIndex[taskId] = { apps: [], accounts: {}, convs: {}, unattributed: null, loading: false, loaded: false }
+      state.chatIndex[taskId] = { apps: [], accounts: {}, convs: {}, unattributed: null, loading: false, loaded: false, retried: false }
     }
     return state.chatIndex[taskId]
   }
@@ -1250,8 +1387,23 @@
       // 进不了会话树的聊天行（对方账号/应用码为空）。老宿主不返回这一节 → null，界面不显示。
       index.unattributed = payload.unattributed || null
       index.loaded = true
+      index.retried = false
     } catch {
       index.apps = []
+      // 失败不能静默：apps 置空后树上整个缺应用行，用户只会以为「数据丢了」。
+      // 先自动补拉一次（多为后端/网络瞬时抖动），仍失败才提示手动刷新。
+      // 重试仅在当前检材仍在前台且尚未加载成功时发起，切走后不堆无效请求；
+      // 重新进入该检材时 ensureChatIndex 会因 loaded=false 自然再拉。
+      if (index.retried) {
+        toast('会话树加载失败，请刷新页面重试')
+      } else if (state.taskId === taskId && !index.loaded) {
+        index.retried = true
+        setTimeout(() => {
+          if (state.taskId === taskId && !index.loaded) {
+            ensureChatIndex(taskId).then((retry) => { if (retry.loaded) renderTree() })
+          }
+        }, 1500)
+      }
     } finally {
       index.loading = false
     }
@@ -1337,8 +1489,9 @@
   }
 
   /**
-   * 树上的一段聊天导航：每个应用一行，展开后是该应用下的本机账号，
-   * 账号展开后分「好友 / 群聊」两组，组展开才是具体会话。
+   * 树上的一段聊天导航：每个应用一行，展开后直接是该应用下的本机账号；
+   * 好友/群会话清单收在中栏（树里不再重复挂「聊天记录」中间层），点账号行
+   * 即在中栏打开。
    * @param task - 所属检材。
    * @returns 应用节点 HTML（没有聊天数据时为空串）。
    */
@@ -1359,89 +1512,32 @@
         + '<span class="db-appgl" data-tone="' + esc(APP_TONE[app.app_name] || 'other') + '">'
         + esc(appGlyph(app.app_name)) + '</span>'
         + '<span class="db-app-name">' + esc(app.app_name) + '</span>'
-        + '<span class="db-nums">' + fmtNum(app.account_count) + ' 账号</span>'
+        + '<span class="db-nums">'
+        + (LEGACY ? fmtNum(app.account_count) + ' 账号' : shortCount(app.total_messages || 0))
+        + '</span>'
         + '</button>'
       if (!open) return '<div class="db-chatblock">' + head + '</div>'
+      // 应用展开后直接是本机账号：好友/群会话清单已收进中栏，树里不再挂
+      // 「聊天记录」类型节点（目录模式与 legacy 同构）。
       const kids = accounts.map((account) => accountTreeHtml(task, app, account)).join('')
       return '<div class="db-chatblock">' + head + kids + '</div>'
     }).join('')
   }
 
-  /** 账号节点：昵称当标题，账号当副标，右侧给好友/群数量。 */
+  /**
+   * 账号节点：昵称当标题、账号当副标。好友/群会话清单已收进中栏，树里不再
+   * 挂分组与会话行（避免与第二栏重复），点整行即选中账号、中栏给会话清单。
+   */
   function accountTreeHtml(task, app, account) {
     const code = app.app_code
     const owner = account.owner_account || ''
-    const key = 'acc:' + code + '|' + owner
-    const open = Boolean(state.open[key])
     const title = account.owner_name || owner || '未命名账号'
     const active = state.chatApp === code && state.chatOwner === owner && state.chatPeer.length === 0
-    const head = '<button class="db-acc-row' + (active ? ' active' : '') + '" type="button"'
+    return '<button class="db-acc-row' + (active ? ' active' : '') + '" type="button"'
       + ' data-act="cacc" data-task="' + esc(task.task_id) + '" data-app="' + esc(code) + '"'
       + ' data-owner="' + esc(owner) + '" title="' + esc(title + ' · ' + owner) + '">'
-      + '<span class="db-caret' + (open ? '' : ' shut') + '">' + ICON.caret + '</span>'
       + '<span class="db-acc-name">' + esc(title) + '</span>'
-      + '<span class="db-nums">' + (Number(account.private_count) || 0) + ' 好友 · '
-      + (Number(account.group_count) || 0) + ' 群</span>'
-      + '</button>'
-    if (!open) return head
-    return head
-      + groupTreeHtml(task, app, account, 'private', '好友', Number(account.private_count) || 0)
-      + groupTreeHtml(task, app, account, 'group', '群聊', Number(account.group_count) || 0)
-  }
-
-  /** 「好友」/「群聊」分组：点开才铺会话行，默认收起，避免一次画几百行。 */
-  function groupTreeHtml(task, app, account, kind, title, total) {
-    const code = app.app_code
-    const owner = account.owner_account || ''
-    const key = 'grp:' + code + '|' + owner + '|' + kind
-    const open = Boolean(state.open[key])
-    const head = '<button class="db-convgrp' + (open ? ' open' : '') + '" type="button"'
-      + ' data-act="cgrp" data-task="' + esc(task.task_id) + '" data-app="' + esc(code) + '"'
-      + ' data-owner="' + esc(owner) + '" data-kind="' + kind + '">'
-      + '<span class="db-caret' + (open ? '' : ' shut') + '">' + ICON.caret + '</span>'
-      + '<span class="db-grp-name">' + esc(title) + '</span>'
-      + '<span class="db-nums">' + fmtNum(total) + '</span>'
-      + '</button>'
-    if (!open) return head
-    const list = convsOf(code, owner, kind)
-    if (list.length === 0) return head + '<div class="db-conv-empty">这个分类下没有会话</div>'
-    const limitKey = key
-    const limit = Number(state.convLimit[limitKey]) || 40
-    const shown = list.slice(0, limit)
-    // 同一分类下有多个模块（如抖音同时有 020500 私聊与 030400 私信）时，每行标出模块名，
-    // 否则两个同名会话并排出现，调查员分不清哪条是哪张表来的。
-    const multiModule = new Set(list.map((conv) => conv.module_code || '')).size > 1
-    const rows = shown.map((conv) => convRow(task, app, account, conv, multiModule)).join('')
-    const more = list.length > shown.length
-      ? '<button class="db-more" type="button" data-act="cmore" data-key="' + esc(limitKey) + '">'
-        + ICON.caret + '展开其余 ' + fmtNum(list.length - shown.length) + ' 个会话</button>'
-      : ''
-    return head + rows + more
-  }
-
-  /** 一条会话行：群聊带「群」标，有线索的带风险点。
-   *  `label_fallback` 非空表示标题不是采集到的昵称/群名（profile=资料表补的，
-   *  account=只能如实写账号）：画得弱一些，免得被当成真名。 */
-  function convRow(task, app, account, conv, multiModule) {
-    const sameModule = !state.moduleCode || state.moduleCode === (conv.module_code || '')
-    const active = state.chatApp === app.app_code && state.chatOwner === (account.owner_account || '')
-      && state.chatPeer === conv.peer_account && state.chatKind === conv.type && sameModule
-    const risk = Number(conv.clue_count) || 0
-    const fb = conv.label_fallback ? ' fb-' + conv.label_fallback : ''
-    const fbTitle = conv.label_fallback === 'account'
-      ? '采集端未记录' + (conv.type === 'group' ? '群名' : '对方昵称') + '，以账号如实代替'
-      : (conv.label_fallback === 'profile' ? '名称来自账号/群资料表' : '')
-    const modTag = multiModule && conv.module_title
-      ? '<span class="db-modtag">' + esc(conv.module_title) + '</span>' : ''
-    return '<button class="db-convrow' + (active ? ' active' : '') + fb + '" type="button"'
-      + ' data-act="cchat" data-task="' + esc(task.task_id) + '" data-app="' + esc(app.app_code) + '"'
-      + ' data-owner="' + esc(account.owner_account || '') + '" data-kind="' + esc(conv.type) + '"'
-      + ' data-module="' + esc(conv.module_code) + '" data-peer="' + esc(conv.peer_account) + '"'
-      + ' title="' + esc((conv.label || conv.peer_account) + ' · ' + fmtNum(conv.msg_count) + ' 条消息'
-        + (fbTitle ? '（' + fbTitle + '）' : '')) + '">'
-      + '<span class="db-conv-name">' + esc(conv.label || conv.peer_account) + '</span>' + modTag
-      + (risk > 0 ? '<span class="db-risk" data-lv="' + esc(conv.risk_level || 'low') + '">' + risk + '</span>' : '')
-      + '<span class="db-nums">' + fmtNum(conv.msg_count) + '</span>'
+      + '<span class="db-nums mono">' + esc(owner) + '</span>'
       + '</button>'
   }
 
@@ -1477,21 +1573,24 @@
     const folded = state.folded[task.task_id] !== false
     const sorted = modules.slice().sort((a, b) => Number(b.record_count) - Number(a.record_count))
     const showAll = Boolean(state.showAll[task.task_id])
-    const grouped = groupedRows(task, sorted, showAll)
+    // 目录模式（默认）：应用语义组 + 7 数据域平铺；?layout=legacy 保留旧五族平铺。
+    const grouped = LEGACY
+      ? groupedRows(task, sorted, showAll)
+      : catalogRows(task, sorted, showAll)
     const rows = grouped.html
     const rest = grouped.hidden
     const conversations = sorted.reduce((sum, item) => sum + (Number(item.conversation_count) || 0), 0)
     const records = Number(task.total_rows) || sorted.reduce((sum, item) => sum + Number(item.record_count), 0)
 
     const nums = records > 0
-      ? (conversations > 0 ? fmtNum(conversations) + ' / ' : '') + fmtNum(records)
+      ? (conversations > 0 ? shortCount(conversations) + ' / ' : '') + shortCount(records)
       : '—'
 
     const more = rest > 0
       ? '<button class="db-more" type="button" data-act="more" data-task="' + esc(task.task_id) + '">'
         + ICON.caret + '展开其余 ' + rest + ' 个模块</button>'
       : (showAll && sorted.length > GROUP_TOP
-        ? '<button class="db-more" type="button" data-act="more" data-task="' + esc(task.task_id) + '">'
+        ? '<button class="db-more" type="button" data-act="less" data-task="' + esc(task.task_id) + '">'
           + ICON.caret + '收起模块</button>'
         : '')
 
@@ -1505,10 +1604,11 @@
         + ' 已归档，但还没有解析入库的记录。解析完成后会自动出现在这棵树上，无需手动导入。</div>'
       : ''
 
-    // 有聊天数据的检材：先按「应用 → 账号 → 好友/群」铺一层，再挂原始模块。
-    // 模块区保留全部模块（含聊天模块的原始表），需要看原始列时仍从这里进。
+    // 目录模式：应用节点（聊天导航）与数据域/应用语义组平铺同级（设计稿 §3.1），
+    // 不再有「按模块浏览」分隔标题；legacy 模式保留原分隔。全部原始模块表仍可
+    // 从右区「总览」页看到。
     const chatHtml = chatTreeHtml(task)
-    const modHead = chatHtml.length > 0
+    const modHead = LEGACY && chatHtml.length > 0
       ? '<div class="db-grp db-grp-sep">按模块浏览<span class="n">' + modules.length + '</span></div>'
       : ''
 
@@ -1524,6 +1624,18 @@
   }
 
   /**
+   * 模块行显示名：剥掉「App 」类应用前缀（如「App 账号信息」→「账号信息」），
+   * 让目录域组内的所有列表项与普通模块行同构；模块码与数据不受影响。
+   * @param module - 模块摘要。
+   * @returns 树行显示名。
+   */
+  function modLabel(module) {
+    const raw = String(module.label || module.module_code || '?').trim()
+    const stripped = raw.replace(/^app\s*[·:：\-—]?\s*/i, '').trim()
+    return stripped.length > 0 ? stripped : raw
+  }
+
+  /**
    * 树里的一个模块行。计数写成「会话 / 记录」，聊天模块才有会话数。
    * @param task - 所属检材。
    * @param item - 模块摘要。
@@ -1532,14 +1644,16 @@
   function moduleRow(task, item) {
     const active = task.task_id === state.taskId && item.module_code === state.moduleCode
     const conv = Number(item.conversation_count) || 0
+    // 树内计数 >10 万缩写（19.4万），全量数字放 title（设计稿 §5.1）。
     const count = conv > 0
-      ? fmtNum(conv) + ' / ' + fmtNum(item.record_count)
-      : fmtNum(item.record_count)
+      ? fmtNum(conv) + ' / ' + shortCount(item.record_count)
+      : shortCount(item.record_count)
+    const label = modLabel(item)
     return '<button class="db-mod' + (active ? ' active' : '') + '" type="button"'
       + ' data-act="module" data-task="' + esc(task.task_id) + '" data-module="' + esc(item.module_code) + '"'
-      + ' title="' + esc(item.label) + '">'
+      + ' title="' + esc(label + ' · ' + fmtNum(item.record_count) + ' 条记录') + '">'
       + '<span class="db-glyph" data-fam="' + esc(item.family || 'other') + '">' + esc(glyphOf(item)) + '</span>'
-      + '<span class="db-mod-name">' + esc(item.label) + '</span>'
+      + '<span class="db-mod-name">' + esc(label) + '</span>'
       + '<span class="db-nums">' + count + '</span>'
       + '</button>'
   }
@@ -1570,6 +1684,80 @@
         ? '<div class="db-grp">' + FAMILY_LABEL[family] + '<span class="n">' + items.length + '</span></div>'
         : ''
       return head + shown.map((item) => moduleRow(task, item)).join('')
+    }).join('')
+    return { html, hidden }
+  }
+
+  /**
+   * 目录模式下模块所属分组的键，与 catalogRows 的分组口径同源（「展开其余
+   * 模块」需要按同一口径把收起的组一并打开）。
+   * @param item - 模块摘要。
+   * @returns 分组键（'chat' / 应用语义 type / 数据域 / 'other'）。
+   */
+  function catalogGroupKey(item) {
+    if (item.domain === 'app') {
+      // 聊天码归「聊天记录」组；账号/动态码检材级展示：与数据域同级平铺成
+      // 自己的组（§4 v1.1 收窄口径）。
+      return item.type === 'chat' ? 'chat' : (CATALOG_LABEL[item.type] ? item.type : 'other')
+    }
+    return CATALOG_LABEL[item.domain] ? item.domain : 'other'
+  }
+
+  /**
+   * P0 目录树分组（设计稿 §3.1/§3.2）：应用语义组与 7 数据域平铺。已被应用
+   * 节点会话清单（中栏）覆盖的聊天码不重复出现；索引未加载或无会话的聊天码
+   * 兜底进「聊天记录」组，保证 52 个模块码个个在树上可达（验收 A1）。
+   * @param task - 所属检材。
+   * @param modules - 已按记录数排序的完整模块列表。
+   * @param showAll - 是否展开全部。
+   * @returns `html` 为分组后的行，`hidden` 为被折叠的行数。
+   */
+  function catalogRows(task, modules, showAll) {
+    const index = chatIndexOf(task.task_id)
+    const covered = new Set()
+    for (const list of Object.values(index.convs || {})) {
+      for (const conv of list) {
+        if (conv.module_code) covered.add(conv.module_code)
+      }
+    }
+    const groups = new Map()
+    for (const item of modules) {
+      // 已被应用节点会话清单（中栏）覆盖的聊天码不重复出现（§3.1）；索引未
+      // 加载或无会话时兜底进「聊天记录」组，保 52 码树上可达（验收 A1）。
+      if (item.domain === 'app' && item.type === 'chat' && covered.has(item.module_code)) continue
+      const key = catalogGroupKey(item)
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(item)
+    }
+    let hidden = 0
+    const html = CATALOG_ORDER.filter((key) => groups.has(key)).map((key) => {
+      const items = groups.get(key)
+      const openKey = 'dom:' + key
+      // 当前检材正看着组内某个模块时，这一组默认展开，选中行才可见；但用户
+      // 显式切换过的组一律以 state.open 记录为准——选中组内模块不能阻止收起
+      // （否则组头点击会与视觉相反，表现为「必须切换选中才能收缩」）。
+      const activeInside = task.task_id === state.taskId
+        && items.some((item) => item.module_code === state.moduleCode)
+      const open = state.open[openKey] !== undefined
+        ? Boolean(state.open[openKey])
+        : activeInside
+      const total = items.reduce((sum, item) => sum + (Number(item.record_count) || 0), 0)
+      const shown = open ? (showAll ? items : items.slice(0, GROUP_TOP)) : []
+      hidden += items.length - shown.length
+      const head = '<button class="db-catgrp' + (open ? ' open' : '') + '" type="button"'
+        + ' data-act="catgrp" data-key="' + esc(openKey) + '"'
+        + ' title="' + esc(CATALOG_LABEL[key] + ' · ' + fmtNum(total) + ' 条记录') + '">'
+        + '<span class="db-caret' + (open ? '' : ' shut') + '">' + ICON.caret + '</span>'
+        + '<span class="db-glyph" data-fam="' + CATALOG_TONE[key] + '">'
+        + esc(CATALOG_LABEL[key].charAt(0)) + '</span>'
+        + '<span class="db-mod-name">' + esc(CATALOG_LABEL[key]) + '</span>'
+        + '<span class="db-nums">' + shortCount(total) + '</span>'
+        + '</button>'
+      const more = open && items.length > shown.length
+        ? '<button class="db-more" type="button" data-act="more" data-task="' + esc(task.task_id) + '">'
+          + ICON.caret + '展开其余 ' + fmtNum(items.length - shown.length) + ' 个模块</button>'
+        : ''
+      return head + shown.map((item) => moduleRow(task, item)).join('') + more
     }).join('')
     return { html, hidden }
   }
@@ -1794,7 +1982,7 @@
 
   /* ── 聊天浏览：应用概览 / 账号概览 / 会话消息 ───────────────────────── */
 
-  /** 选中一个应用：右侧显示它的账号清单，树里保持展开。 */
+  /** 选中一个应用：三栏模式下右区显示应用概览，中栏显示本机账号清单。 */
   async function selectApp(taskId, appCode) {
     state.taskId = taskId
     state.chatApp = appCode
@@ -1803,6 +1991,9 @@
     state.chatKind = ''
     state.moduleCode = ''
     state.view = 'records'
+    // 换了应用上下文，中栏的标签与搜索词一并复位。
+    state.chatTab = ''
+    state.convQuery = ''
     // 树只沿当前路径展开一条：否则同级应用都摊着，账号行会串在一起。
     for (const key of Object.keys(state.open)) {
       if (key.startsWith('app:')) state.open[key] = false
@@ -1811,9 +2002,13 @@
     renderTree()
     renderMain()
     syncUrl()
+    // 中栏与树共用聊天索引：还没就绪时中栏先画「加载中」壳，就绪后补一帧。
+    if (!chatIndexOf(taskId).loaded) {
+      void ensureChatIndex(taskId).then(() => { renderTree(); renderMain() })
+    }
   }
 
-  /** 选中一个账号：右侧显示它名下的好友与群。 */
+  /** 选中一个账号：右区显示账号概览，中栏显示会话清单（kind 标签 + 搜索）。 */
   async function selectAccount(taskId, appCode, owner) {
     state.taskId = taskId
     state.chatApp = appCode
@@ -1822,10 +2017,17 @@
     state.chatKind = ''
     state.moduleCode = ''
     state.view = 'records'
+    // 换账号 = 换会话清单，中栏状态复位。
+    state.chatTab = ''
+    state.convQuery = ''
     state.open['app:' + appCode] = true
     renderTree()
     renderMain()
     syncUrl()
+    // 中栏会话清单依赖聊天索引：没就绪先画壳，就绪后补一帧。
+    if (!chatIndexOf(taskId).loaded) {
+      void ensureChatIndex(taskId).then(() => { renderTree(); renderMain() })
+    }
   }
 
   /**
@@ -1850,16 +2052,19 @@
     state.chatMsgs = []
     state.chatTotal = conv ? Number(conv.msg_count) || 0 : 0
     state.chatOffset = 0
-    // 树要能定位到当前会话：把应用、账号、好友/群三级都展开。
+    // 树要能定位到当前账号：把应用、账号两级展开（会话清单在中栏，树里无会话行）。
     state.open['app:' + appCode] = true
     state.open['acc:' + appCode + '|' + (owner || '')] = true
-    state.open['grp:' + appCode + '|' + (owner || '') + '|' + kind] = true
     renderTree()
-    // 会话在树里可能排很后（一份检材几百个会话），把它滚进可视区。
-    const picked = qs('#dbTree .db-convrow.active')
+    // 树上的账号行可能排很后（一份检材几百个账号），把它滚进可视区。
+    const picked = qs('#dbTree .db-acc-row.active')
     if (picked) picked.scrollIntoView({ block: 'center' })
     renderMain()
     syncUrl()
+    // 会话名与媒体 Tab 计数取自聊天索引：没就绪先用兜底名，就绪后补一帧。
+    if (!chatIndexOf(taskId).loaded) {
+      void ensureChatIndex(taskId).then(() => { renderTree(); renderMain() })
+    }
     await loadChatPage(Math.max(1, Number(startPage) || 1), jumpId || '')
     // 语音转写条跟着会话一起出现：同一检材内切换会话不会重复请求。
     refreshAsr().catch(() => {})
@@ -1878,6 +2083,10 @@
     renderChatMsgs()
     let payload
     try {
+      const key = sumKey()
+      // P1 媒体 Tab：chatMedia 非空时按类型过滤（total 变为过滤后条数）；
+      // [文件]/[转账类] 计数无物化列，首次打开该会话时附带请求并缓存。
+      const needCounts = !state.chatMediaCounts[key]
       payload = await api('chatTimeline', {
         task: state.taskId,
         app: state.chatApp,
@@ -1886,8 +2095,11 @@
         owner: state.chatOwner,
         limit,
         offset: Math.max(0, (page - 1) * limit),
+        ...(state.chatMedia ? { media: state.chatMedia } : {}),
+        ...(needCounts ? { mediaCounts: '1' } : {}),
         ...(jumpId ? { jumpId } : {}),
       })
+      if (needCounts && payload.media_counts) state.chatMediaCounts[key] = payload.media_counts
     } catch (error) {
       if (seq !== state.chatSeq) return
       state.chatLoading = false
@@ -1951,8 +2163,62 @@
     return Math.min(chatPages(), Math.floor(state.chatOffset / CHAT_PAGE) + 1)
   }
 
+  /** 当前会话对象（chatIndex 里按六元组定位，找不到返回 null）。 */
+  function currentConv() {
+    return (chatIndexOf(state.taskId).convs[state.chatApp] || [])
+      .find((item) => item.peer_account === state.chatPeer && item.type === state.chatKind
+        && (item.owner_account || '') === (state.chatOwner || '')
+        && (!state.moduleCode || (item.module_code || '') === state.moduleCode)) || null
+  }
+
+  /* ── P1 媒体 Tab ─────────────────────────────────────────────────────── */
+
+  /** 媒体 Tab 定义：key 与后端 _CHAT_MEDIA_PREDICATES / 过滤参数同口径。 */
+  const MEDIA_TABS = [
+    { key: '', label: '全部' },
+    { key: 'image', label: '图片' },
+    { key: 'voice', label: '语音' },
+    { key: 'video', label: '视频' },
+    { key: 'file', label: '文件' },
+    { key: 'transfer', label: '转账' },
+  ]
+
+  /** 各 Tab 计数：图片/语音/视频取 chat_conversations 物化值；文件/转账取按需缓存。 */
+  function mediaTabCounts() {
+    const conv = currentConv()
+    const cached = state.chatMediaCounts[sumKey()] || null
+    return {
+      '': conv ? Number(conv.msg_count) || 0 : Number(state.chatTotal) || 0,
+      image: conv ? Number(conv.img_count) || 0 : 0,
+      voice: conv ? Number(conv.voice_count) || 0 : 0,
+      video: conv ? Number(conv.video_count) || 0 : 0,
+      file: cached ? Number(cached.file) || 0 : null,
+      transfer: cached ? Number(cached.transfer) || 0 : null,
+    }
+  }
+
+  /** 媒体 Tab 条 HTML（聊天窗口头部下方，点击过滤消息流）。 */
+  function mediaTabsHtml() {
+    const counts = mediaTabCounts()
+    return MEDIA_TABS.map((tab) => {
+      const active = state.chatMedia === tab.key
+      const n = counts[tab.key]
+      return '<button type="button" class="db-medtab' + (active ? ' on' : '')
+        + '" data-act="mediatab" data-media="' + tab.key + '"'
+        + (n === null ? ' title="打开后统计"' : '')
+        + '>' + tab.label
+        + (n === null ? '' : ' <i>' + fmtNum(n) + '</i>') + '</button>'
+    }).join('')
+  }
+
+  /** 只重绘 Tab 条（点击切换后调用，不闪消息区）。 */
+  function renderMediaTabs() {
+    const host = qs('#dbMediaTabs')
+    if (host) host.innerHTML = mediaTabsHtml()
+  }
+
   /**
-   * 聊天窗口整块：标题栏（谁、哪个账号、多少条）+ 消息区 + 页码。
+   * 聊天窗口整块：标题栏（谁、哪个账号、多少条）+ 媒体 Tab + 消息区 + 页码。
    * 消息区单独可替换，翻页时只重画气泡，不闪标题。
    * @returns 聊天窗口 HTML。
    */
@@ -1961,9 +2227,7 @@
     if (state.sum && state.sum.key !== sumKey()) state.sum = null
     const app = appOf(state.chatApp)
     const account = accountOf(state.chatApp, state.chatOwner)
-    const conv = (chatIndexOf(state.taskId).convs[state.chatApp] || [])
-      .find((item) => item.peer_account === state.chatPeer && item.type === state.chatKind
-        && (item.owner_account || '') === (state.chatOwner || ''))
+    const conv = currentConv()
     const title = state.chatLabel || state.chatPeer
     const tone = APP_TONE[app ? app.app_name : ''] || 'other'
     const bits = []
@@ -2000,6 +2264,8 @@
       + '<div class="db-vid-slot" id="dbVidSlot">' + vidBarHtml() + '</div>'
       + '</div>'
       + '</div>'
+      // P1 媒体 Tab：全部/图片/语音/视频/文件/转账，计数来自物化列与按需缓存。
+      + '<div class="db-medtabs" id="dbMediaTabs">' + mediaTabsHtml() + '</div>'
       + '<div class="db-sumpanel' + (state.sum && state.sum.open ? ' show' : '')
       + '" id="dbSumPanel">' + sumPanelInner() + '</div>'
       + '<div class="db-msgs" id="dbMsgs">' + msgsHtml() + '</div>'
@@ -2946,6 +3212,226 @@
       + '</tbody></table></div>'
   }
 
+  /* ── P1 聊天三栏：树 | 中栏（会话/账号） | 右区（聊天窗/概览） ─────────
+   * 设计原则「三栏仅聊天」：只有点应用进入聊天上下文（state.chatApp 非空）
+   * 才出现中栏；legacy 模式与所有两栏场景（模块记录表）不受影响。 */
+
+  /**
+   * 同步三栏布局：聊天上下文显示中栏并填充会话/账号列表，其余场景一律两栏
+   * （中栏 hidden 且清空 DOM）。renderMain 每次重绘前调用。
+   */
+  function syncLayout() {
+    const body = qs('.db-body')
+    const mid = qs('#dbMid')
+    if (!body || !mid) return
+    const chatContext = !LEGACY && state.chatApp.length > 0
+    body.classList.toggle('threecol', chatContext)
+    if (!chatContext) {
+      mid.hidden = true
+      mid.innerHTML = ''
+      return
+    }
+    mid.hidden = false
+    mid.innerHTML = renderMid()
+    bindMid(mid)
+  }
+
+  /** 中栏内容：选中账号 → 会话列表；只选应用 → 本机账号列表。 */
+  function renderMid() {
+    const index = chatIndexOf(state.taskId)
+    if (!index.loaded) {
+      return '<div class="db-mid-head"><h3>会话索引</h3></div>'
+        + '<div class="db-mid-empty">正在加载会话索引…</div>'
+    }
+    return state.chatOwner.length > 0 ? midConvListHtml() : midAccountsHtml()
+  }
+
+  /** 中栏 · 本机账号列表（应用级）：点头像行选中账号，右侧给应用概览。 */
+  function midAccountsHtml() {
+    const app = appOf(state.chatApp)
+    const accounts = chatIndexOf(state.taskId).accounts[state.chatApp] || []
+    const title = app ? app.app_name : state.chatApp
+    const rows = accounts.map((acc) => {
+      const active = (acc.owner_account || '') === (state.chatOwner || '')
+      const name = acc.owner_name || acc.owner_account
+      return '<button type="button" class="db-mrow' + (active ? ' active' : '') + '"'
+        + ' data-act="cacc" data-task="' + esc(state.taskId) + '"'
+        + ' data-app="' + esc(state.chatApp) + '" data-owner="' + esc(acc.owner_account) + '">'
+        + '<span class="db-mrow-gl" data-tone="app">' + esc(firstChar(name)) + '</span>'
+        + '<span class="db-mrow-main"><b>' + esc(name) + '</b>'
+        + '<i class="mono">' + esc(acc.owner_account) + '</i></span>'
+        + '<span class="db-mrow-meta">' + fmtNum(acc.msg_count) + ' 条'
+        + ' · ' + fmtNum(acc.private_count) + ' 好友 · ' + fmtNum(acc.group_count) + ' 群</span>'
+        + '</button>'
+    }).join('')
+    return '<div class="db-mid-head"><h3>' + esc(title) + ' · 本机账号</h3>'
+      + '<span class="db-mid-cnt">' + fmtNum(accounts.length) + '</span></div>'
+      + '<div class="db-mid-list">' + (rows
+        || '<div class="db-mid-empty">这个应用没有识别到本机账号</div>')
+      + '</div>'
+  }
+
+  /** 中栏会话行的 kind 归组口径：私信(030400) / 群聊(020600 或 type=group) / 其余私聊。 */
+  function midTabOf(conv) {
+    if (conv.module_code === '030400') return 'dm'
+    if (conv.type === 'group' || conv.module_code === '020600') return 'group'
+    return 'private'
+  }
+
+  const MID_TABS = [
+    { key: '', label: '全部' },
+    { key: 'private', label: '私聊' },
+    { key: 'group', label: '群聊' },
+    { key: 'dm', label: '私信' },
+  ]
+
+  /** 当前账号下按中栏标签与搜索词过滤后的会话列表（客户端过滤，不回库）。 */
+  function midConvs() {
+    const all = (chatIndexOf(state.taskId).convs[state.chatApp] || [])
+      .filter((item) => (item.owner_account || '') === (state.chatOwner || ''))
+    const q = state.convQuery.toLowerCase()
+    return all
+      .filter((conv) => state.chatTab.length === 0 || midTabOf(conv) === state.chatTab)
+      .filter((conv) => q.length === 0
+        || String(conv.label || '').toLowerCase().includes(q)
+        || String(conv.peer_account || '').toLowerCase().includes(q))
+      .sort((a, b) => (Number(b.msg_count) || 0) - (Number(a.msg_count) || 0))
+  }
+
+  /** 中栏会话行（msg_count 倒序，长列表折叠 + 「展开其余」）。 */
+  function midConvRowsHtml() {
+    const list = midConvs()
+    const midKey = 'mid:' + state.chatApp + '|' + (state.chatOwner || '')
+    const limit = Number(state.convLimit[midKey]) || 200
+    const shown = list.slice(0, limit)
+    const rows = shown.map((conv) => {
+      const active = conv.peer_account === state.chatPeer && conv.type === state.chatKind
+        && (!state.moduleCode || (conv.module_code || '') === state.moduleCode)
+      const kind = midTabOf(conv)
+      const kindTag = kind === 'group' ? '<u data-k="group">群</u>'
+        : kind === 'dm' ? '<u data-k="dm">信</u>' : ''
+      const media = [
+        Number(conv.img_count) > 0 ? '图' + fmtNum(conv.img_count) : '',
+        Number(conv.voice_count) > 0 ? '语' + fmtNum(conv.voice_count) : '',
+        Number(conv.video_count) > 0 ? '视' + fmtNum(conv.video_count) : '',
+      ].filter(Boolean).join(' ')
+      const name = conv.label || conv.peer_account
+      return '<button type="button" class="db-mconv' + (active ? ' active' : '') + '"'
+        + ' data-act="cconv" data-task="' + esc(state.taskId) + '"'
+        + ' data-app="' + esc(state.chatApp) + '" data-owner="' + esc(state.chatOwner) + '"'
+        + ' data-kind="' + esc(conv.type) + '" data-module="' + esc(conv.module_code) + '"'
+        + ' data-peer="' + esc(conv.peer_account) + '">'
+        + '<span class="db-mconv-gl" data-tone="app">' + esc(firstChar(name)) + '</span>'
+        + '<span class="db-mconv-main">'
+        + '<span class="db-mconv-top">' + kindTag + '<b>' + esc(name) + '</b>'
+        + '<i class="mono">' + esc(conv.peer_account) + '</i></span>'
+        + '<span class="db-mconv-prev">' + esc(String(conv.last_body || '').slice(0, 60)) + '</span>'
+        + '</span>'
+        + '<span class="db-mconv-meta"><b>' + fmtNum(conv.msg_count) + '</b>'
+        + (media ? '<i>' + esc(media) + '</i>' : '')
+        + '<time>' + esc(String(conv.last_time || '').slice(5, 16)) + '</time></span>'
+        + '</button>'
+    }).join('')
+    return rows + (list.length > limit
+      ? '<button type="button" class="db-mid-more" data-act="cmore" data-key="' + esc(midKey) + '">'
+        + '展开其余 ' + fmtNum(list.length - limit) + ' 个</button>' : '')
+  }
+
+  /** 中栏 · 会话列表（账号级）：kind 分组标签 + 搜索框 + 会话行。 */
+  function midConvListHtml() {
+    const app = appOf(state.chatApp)
+    const account = accountOf(state.chatApp, state.chatOwner)
+    const all = (chatIndexOf(state.taskId).convs[state.chatApp] || [])
+      .filter((item) => (item.owner_account || '') === (state.chatOwner || ''))
+    const counts = { '': all.length, private: 0, group: 0, dm: 0 }
+    for (const conv of all) counts[midTabOf(conv)] += 1
+    const tabs = MID_TABS.map((tab) => (counts[tab.key] > 0 || tab.key === ''
+      ? '<button type="button" class="db-mtab' + (state.chatTab === tab.key ? ' on' : '')
+        + '" data-act="mtab" data-tab="' + tab.key + '">'
+        + tab.label + ' <i>' + fmtNum(counts[tab.key]) + '</i></button>'
+      : '')).join('')
+    const name = account ? (account.owner_name || account.owner_account) : state.chatOwner
+    return '<div class="db-mid-head"><h3>' + esc(name) + ' · 会话</h3>'
+      + '<span class="db-mid-cnt">' + fmtNum(all.length) + '</span></div>'
+      + '<div class="db-mid-tabs">' + tabs + '</div>'
+      + '<div class="db-mid-search">' + ICON.search
+      + '<input id="dbConvSearch" type="search" placeholder="搜索会话" autocomplete="off"'
+      + ' value="' + esc(state.convQuery) + '"></div>'
+      + '<div class="db-mid-list" id="dbMidList">' + midConvRowsHtml() + '</div>'
+  }
+
+  /** 中栏内交互绑定：搜索框逐字过滤只换列表，不整栏重绘（保住输入焦点）。 */
+  function bindMid(mid) {
+    const input = qs('#dbConvSearch', mid)
+    if (!input) return
+    input.addEventListener('input', () => {
+      state.convQuery = input.value.trim()
+      const listEl = qs('#dbMidList', mid)
+      if (listEl) listEl.innerHTML = midConvRowsHtml()
+    })
+  }
+
+  /**
+   * 右区 · 应用概览（聊天上下文的应用级）：账号/会话/消息/媒体总量，
+   * 引导从中间栏继续下钻。legacy 模式不使用（右区仍是账号清单表）。
+   */
+  function appPaneHtml() {
+    const index = chatIndexOf(state.taskId)
+    const app = appOf(state.chatApp)
+    const accounts = index.accounts[state.chatApp] || []
+    const convs = index.convs[state.chatApp] || []
+    const msgs = convs.reduce((sum, conv) => sum + (Number(conv.msg_count) || 0), 0)
+    const media = convs.reduce((acc, conv) => ({
+      img: acc.img + (Number(conv.img_count) || 0),
+      voice: acc.voice + (Number(conv.voice_count) || 0),
+      video: acc.video + (Number(conv.video_count) || 0),
+    }), { img: 0, voice: 0, video: 0 })
+    const tone = APP_TONE[app ? app.app_name : ''] || 'other'
+    const kpis = [
+      [fmtNum(accounts.length), '本机账号'],
+      [fmtNum(convs.length), '个会话'],
+      [fmtNum(msgs), '条消息'],
+      [media.img + media.voice + media.video > 0
+        ? fmtNum(media.img + media.voice + media.video) : '—', '图片/语音/视频'],
+    ].map(([value, label]) => '<div class="db-kpi"><b>' + value + '</b><span>' + label
+      + '</span></div>').join('')
+    return '<div class="db-chatpane"><div class="db-head"><div class="db-head-row">'
+      + '<span class="db-appgl" data-tone="' + esc(tone) + '">' + esc(firstChar(app ? app.app_name : state.chatApp)) + '</span>'
+      + '<h2 class="db-title">' + esc(app ? app.app_name : state.chatApp) + '</h2>'
+      + '<span class="db-tag">' + fmtNum(msgs) + ' 条消息</span>'
+      + '</div><div class="db-sub">从左侧账号列表选择本机账号，继续下钻到会话</div></div>'
+      + '<div class="db-kpis">' + kpis + '</div></div>'
+  }
+
+  /**
+   * 右区 · 账号概览（聊天上下文的账号级）：kind/媒体总量 + 会话去向提示。
+   * 会话清单已在中栏，这里不再重复列表。
+   */
+  function accountPaneHtml() {
+    const index = chatIndexOf(state.taskId)
+    const app = appOf(state.chatApp)
+    const account = accountOf(state.chatApp, state.chatOwner)
+    const convs = (index.convs[state.chatApp] || [])
+      .filter((item) => (item.owner_account || '') === (state.chatOwner || ''))
+    const msgs = convs.reduce((sum, conv) => sum + (Number(conv.msg_count) || 0), 0)
+    const tone = APP_TONE[app ? app.app_name : ''] || 'other'
+    const name = account ? (account.owner_name || account.owner_account) : state.chatOwner
+    const kpis = [
+      [fmtNum(convs.length), '个会话'],
+      [fmtNum(msgs), '条消息'],
+      [fmtNum(account ? account.private_count : 0), '好友'],
+      [fmtNum(account ? account.group_count : 0), '群'],
+    ].map(([value, label]) => '<div class="db-kpi"><b>' + value + '</b><span>' + label
+      + '</span></div>').join('')
+    return '<div class="db-chatpane"><div class="db-head"><div class="db-head-row">'
+      + '<span class="db-appgl" data-tone="' + esc(tone) + '">' + esc(firstChar(name)) + '</span>'
+      + '<h2 class="db-title">' + esc(name) + '</h2>'
+      + '<span class="db-tag mono">' + esc(state.chatOwner) + '</span>'
+      + (app ? '<span class="db-tag">' + esc(app.app_name) + '</span>' : '')
+      + '</div><div class="db-sub">从中间列表选择会话，打开聊天窗口</div></div>'
+      + '<div class="db-kpis">' + kpis + '</div></div>'
+  }
+
   /**
    * 渲染右侧。`mode` 为 `rows` 时只换表格与页码——模块内检索每敲一个字都会取数，
    * 整块重绘会把搜索框一起换掉，光标就丢了。
@@ -2958,19 +3444,23 @@
     const task = currentTask()
 
     if (!task) {
+      syncLayout()
       host.innerHTML = '<div class="db-empty">左侧选择一份检材的模块开始浏览</div>'
       return
     }
 
-    // 聊天三维导航优先：选了会话画聊天窗口，选了账号画会话清单，选了应用画账号清单。
+    // 聊天三维导航优先：选了会话画聊天窗口（三栏：树 | 会话列表 | 聊天窗），
+    // 只选了账号/应用时右区给概览，会话/账号清单在中栏（P1 聊天三栏）。
     if (state.chatApp.length > 0) {
+      syncLayout()
       if (state.chatPeer.length > 0) {
         host.innerHTML = renderChat()
         return
       }
-      host.innerHTML = state.chatOwner.length > 0 ? accountViewHtml() : appViewHtml()
+      host.innerHTML = state.chatOwner.length > 0 ? accountPaneHtml() : appPaneHtml()
       return
     }
+    syncLayout()
 
     // 「总览」或还没选模块：先给一张模块清单，记录数、会话数、占比一眼看完，
     // 点行即进对应模块的记录表。
@@ -3012,7 +3502,7 @@
     host.innerHTML =
       '<div class="db-head">'
       + '<div class="db-head-row">'
-      + '<h2 class="db-title">' + esc(module.label) + '</h2>'
+      + '<h2 class="db-title">' + esc(modLabel(module)) + '</h2>'
       + pills.join('')
       + '<div class="db-tools">'
       + segHtml()
@@ -3228,7 +3718,7 @@
     const link = document.createElement('a')
     const module = currentModule()
     link.href = url
-    link.download = (module ? module.label : 'records') + '-第' + (Math.floor(state.offset / PAGE_SIZE) + 1) + '页.csv'
+    link.download = (module ? modLabel(module) : 'records') + '-第' + (Math.floor(state.offset / PAGE_SIZE) + 1) + '页.csv'
     document.body.appendChild(link)
     link.click()
     link.remove()
@@ -3269,7 +3759,7 @@
     const module = currentModule()
     drawer.innerHTML = '<div class="db-drawer-mask" data-act="detail-close"></div>'
       + '<div class="db-drawer-panel">'
-      + '<div class="db-drawer-head"><h2>' + esc(module ? module.label : '记录') + '</h2>'
+      + '<div class="db-drawer-head"><h2>' + esc(module ? modLabel(module) : '记录') + '</h2>'
       + '<span class="db-tag mono">' + esc(shortId(record.record_id)) + '</span>'
       + '<button class="db-x" type="button" data-act="detail-close">' + ICON.close + '</button></div>'
       + '<div class="db-drawer-body"><dl class="db-fields">' + (rows || '<dt>字段</dt><dd>无</dd>') + '</dl></div>'
@@ -3394,6 +3884,13 @@
     const explicit = Boolean(pending.recordId) || Boolean(params.get('module'))
       || Boolean(params.get('app')) || Boolean(params.get('peer'))
     if (!explicit && snap && snap.taskId === state.taskId) applySnapshot(snap)
+    // 恢复视图的不变量：树上「看得见的展开行」是中栏/右区存在的前提。
+    // 该归一化必须覆盖所有 boot 路径——快照未命中（首次进入/换会话）或 URL
+    // 显式深链（explicit）都会跳过快照恢复，folded 表保持 undefined，
+    // 渲染端按「未显式展开=折叠」处理，而下方 chatIndex 分支又会无条件
+    // 重建视图，造成「树收起而中栏/右区复活」的错位。凡落地检材一律展开，
+    // 视图与树天然一致；会话内的手动收起仍走 toggleTask（清视图）。
+    state.folded[state.taskId] = false
     await loadTree()
     // 深链落到前 8 份之后的检材时模块列表还没预取，补一次——否则右区/子树是空的。
     await ensureModules(state.taskId)
@@ -3412,6 +3909,23 @@
 
     const index = chatIndexOf(state.taskId)
     if (index.apps.length > 0) {
+      // P1 深链补全：URL 只带 peer/owner/kind 没带 app 时，从聊天索引反查所属
+      // 应用与账号（设计稿 §5.3 深链不要求带 app；线索跳转同样依赖这条）。
+      if (state.chatPeer && !state.chatApp) {
+        for (const app of index.apps) {
+          const hit = (index.convs[app.app_code] || []).find((item) => item.peer_account === state.chatPeer
+            && (!state.chatOwner || (item.owner_account || '') === state.chatOwner)
+            && (!state.chatKind || item.type === state.chatKind)
+            && (!state.moduleCode || (item.module_code || '') === state.moduleCode))
+          if (hit) {
+            state.chatApp = app.app_code
+            state.chatOwner = hit.owner_account || ''
+            state.chatKind = hit.type || state.chatKind
+            if (!state.moduleCode) state.moduleCode = hit.module_code || ''
+            break
+          }
+        }
+      }
       // 记录表视图：带 module、没有会话、也没指定应用——含快照还原的「上次看的是某个模块」。
       const wantRecord = Boolean(state.moduleCode) && state.chatPeer === ''
       // 应用在快照里可能已被删掉（换了检材），退回消息量最大的那个。
@@ -3424,9 +3938,6 @@
       }
       state.open['app:' + state.chatApp] = true
       if (state.chatOwner) state.open['acc:' + state.chatApp + '|' + state.chatOwner] = true
-      if (state.chatPeer) {
-        state.open['grp:' + state.chatApp + '|' + state.chatOwner + '|' + state.chatKind] = true
-      }
       if (state.chatPeer) {
         renderTree()
         // 切模块前的页码：同一会话才还原，换会话就从头看。

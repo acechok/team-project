@@ -14,6 +14,7 @@ import { promisify } from 'node:util'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
+import { renderExpertGuidance } from './expert-guidance.ts'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { createSubprocessEngine, EngineError } from './engine.ts'
 import type { EngineClient } from './engine.ts'
@@ -285,7 +286,7 @@ function zipDiskNeed(sourceBytes: number, sourcePath: string, reserveBytes: numb
   const need = Math.round(
     budget.mediaBytes * DISK_MEDIA_FACTOR
     + budget.textBytes * DISK_TEXT_GROW_FACTOR
-    + sourceBytes
+    + sourceBytes,
   ) + reserveBytes
   return need
 }
@@ -545,7 +546,7 @@ class ImportGate {
   /** Give the slot back; hands it to the longest-waiting package first. */
   release(name: string): void {
     this.live = Math.max(0, this.live - 1)
-    const at = this.runners.findIndex((item) => item.name === name)
+    const at = this.runners.findIndex(item => item.name === name)
     if (at >= 0) this.runners.splice(at, 1)
     const next = this.queue.shift()
     if (next !== undefined) next.grant()
@@ -634,7 +635,7 @@ export class BcpDataService extends Service {
   private engine: EngineClient | undefined
   private starting: Promise<EngineClient> | undefined
   /** Session-to-evidence binding; one Session may analyze several packages (串并案). */
-  private readonly sessionTasks = new Map<string, { taskIds: string[], caseId?: string }>()
+  private readonly sessionTasks = new Map<string, { taskIds: string[]; caseId?: string }>()
   /**
    * Session binding ownership: the first authenticated user to bind a session
    * claims it. bind/scope otherwise trust the raw sessionId string, which any
@@ -642,6 +643,13 @@ export class BcpDataService extends Service {
    * analyst's evidence scope. Admins and user-less compositions pass freely.
    */
   private readonly sessionOwners = new Map<string, string>()
+  /**
+   * Expert bound per analysis session (sessionId → expertId). Prompt-only
+   * guidance injected into the system prompt; never a sent conversation message.
+   * Persisted to `expert_bindings.json` next to the session bindings so a host
+   * restart keeps the active specialist for each session.
+   */
+  private readonly expertBindings = new Map<string, string>()
   /** Host-owned case registry; cases file evidence tasks, the engine never sees them. */
   private readonly cases: CaseStore
   /** Multi-user accounts; the HTTP layer resolves every request's user here. */
@@ -689,6 +697,7 @@ export class BcpDataService extends Service {
       String(process.env[PREPARE_TIMEOUT_ENV]))
     this.config = { ...config, prepareTimeoutMs }
     this.loadBindings()
+    this.loadExpertBindings()
     this.cases = new CaseStore(this.workDir())
     this.cases.load()
     // Accounts and model profiles live beside the cases. The bootstrap admin
@@ -767,12 +776,12 @@ export class BcpDataService extends Service {
    * forwards `::1` itself. The webserver may bind after this injection runs,
    * hence the bounded wait for the listening port.
    */
-  private startLoopbackForwarder(webServer: { host: string, port: number | undefined }): void {
+  private startLoopbackForwarder(webServer: { host: string; port: number | undefined }): void {
     if (!isIpv4Loopback(webServer.host)) return
     const attempt = (remaining: number): void => {
       const port = webServer.port
       if (typeof port !== 'number') {
-        if (remaining > 0) setTimeout(() => attempt(remaining - 1), 1000)
+        if (remaining > 0) setTimeout(() =>{  attempt(remaining - 1) }, 1000)
         return
       }
       void this.forwarder.start(port, webServer.host).catch(() => { /* acceleration only */ })
@@ -829,6 +838,41 @@ export class BcpDataService extends Service {
    */
   ownerForSession(sessionId: string): string | undefined {
     return this.sessionOwners.get(sessionId)
+  }
+
+  /**
+   * Bind (or unbind, with an empty/undefined id) an expert to an analysis
+   * session. Persists immediately; the host system-prompt section reads this on
+   * the next assembly, so the switch is prompt-only and sends no message.
+   * @param owner - the caller user id; claims the session if unclaimed, mirroring
+   *   the session/scope ownership model so one analyst cannot rewrite another's.
+   */
+  bindExpertToSession(sessionId: string, expertId: string | undefined, owner?: string): void {
+    if (expertId === undefined || expertId.length === 0) {
+      this.expertBindings.delete(sessionId)
+    } else {
+      this.expertBindings.set(sessionId, expertId)
+    }
+    if (owner !== undefined && owner.length > 0 && !this.sessionOwners.has(sessionId)) {
+      this.sessionOwners.set(sessionId, owner)
+    }
+    this.saveExpertBindings()
+  }
+
+  /** The expert id bound to a session, if any. */
+  boundExpertId(sessionId: string): string | undefined {
+    return this.expertBindings.get(sessionId)
+  }
+
+  /**
+   * Render the bound expert's effective guidance for a session, or '' when the
+   * session is unbound. Consumed by the host system-prompt section registered in
+   * `bcp-forensics-tool` (reads `context.agent.session.id`).
+   */
+  expertGuidanceForSession(sessionId: string): string {
+    const expertId = this.expertBindings.get(sessionId)
+    if (expertId === undefined) return ''
+    return renderExpertGuidance(this.experts.get(expertId))
   }
 
   /**
@@ -1192,7 +1236,7 @@ export class BcpDataService extends Service {
     return this.uploadDir()
   }
 
-  caseWorkspace(caseId?: string): { caseId?: string, title: string, path: string } {
+  caseWorkspace(caseId?: string): { caseId?: string; title: string; path: string } {
     const workDir = this.workDir()
     const id = caseId === undefined || caseId.length === 0 ? undefined : caseId
     if (id === undefined) {
@@ -1288,7 +1332,7 @@ export class BcpDataService extends Service {
     const need = budgetNeed ?? Math.round(sourceBytes * (factor + 1)) + reserve
     if (space.free >= need) return
     const detail = budgetNeed !== undefined
-      ? `按包内容估算（媒体 1:1 落盘、文本落库 ×6、上传留档 1 份，另含保底余量）`
+      ? '按包内容估算（媒体 1:1 落盘、文本落库 ×6、上传留档 1 份，另含保底余量）'
       : `按源包 ×${factor + 1} 经验估算（解压 + 落库）`
     throw new EngineError({
       code: 'disk_insufficient',
@@ -1422,7 +1466,7 @@ export class BcpDataService extends Service {
           continue
         }
         if (value === null || typeof value !== 'object') continue
-        const record = value as { taskIds?: unknown, caseId?: unknown }
+        const record = value as { taskIds?: unknown; caseId?: unknown }
         const ids = Array.isArray(record.taskIds)
           ? record.taskIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
           : []
@@ -1445,6 +1489,41 @@ export class BcpDataService extends Service {
       const path = this.bindingsPath()
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(path, JSON.stringify(Object.fromEntries(this.sessionTasks), null, 2), 'utf8')
+    } catch {
+      // Best effort: the in-memory binding still serves this process.
+    }
+  }
+
+  private expertBindingsPath(): string {
+    return join(this.workDir(), 'expert_bindings.json')
+  }
+
+  private loadExpertBindings(): void {
+    let raw: string
+    try {
+      raw = readFileSync(this.expertBindingsPath(), 'utf8')
+    } catch {
+      return // no file yet — fresh host
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      for (const [sessionId, expertId] of Object.entries(parsed as Record<string, unknown>)) {
+        if (sessionId.length > 0 && typeof expertId === 'string' && expertId.length > 0) {
+          this.expertBindings.set(sessionId, expertId)
+        }
+      }
+    } catch {
+      // A damaged file must never block host startup; ignore it.
+    }
+  }
+
+  /** Persist expert bindings; a write failure never blocks a bind call. */
+  private saveExpertBindings(): void {
+    try {
+      const path = this.expertBindingsPath()
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, JSON.stringify(Object.fromEntries(this.expertBindings), null, 2), 'utf8')
     } catch {
       // Best effort: the in-memory binding still serves this process.
     }
@@ -1646,7 +1725,7 @@ export class BcpDataService extends Service {
    * 旧版靠 `importQueueTip` 加 8 秒 TTL 猜「谁在跑」，超过 8 秒的包一律
    * 报成 null——真实导入动辄十几分钟，界面于是一直显示「没有包在解析」。
    * 现在由闸门自己记账，running 的生命周期正好等于「持有名额」。 */
-  importQueueState(): { running: string | null, queued: number, runningSince: number | null } {
+  importQueueState(): { running: string | null; queued: number; runningSince: number | null } {
     const head = importGate.running()
     return {
       running: head === null ? null : head.name,
@@ -1731,11 +1810,11 @@ export class BcpDataService extends Service {
    */
   async recordSummaries(
     taskId: string, recordIds: readonly string[],
-  ): Promise<Record<string, { time: string, module_label: string, excerpt: string }>> {
+  ): Promise<Record<string, { time: string; module_label: string; excerpt: string }>> {
     const engine = await this.ensureEngine()
     return await engine.request({
       op: 'recordSummaries', taskId, record_ids: [...recordIds],
-    }) as Record<string, { time: string, module_label: string, excerpt: string }>
+    }) as Record<string, { time: string; module_label: string; excerpt: string }>
   }
 
   /**
@@ -1842,7 +1921,7 @@ export class BcpDataService extends Service {
     const offset = Math.max(0, spec.offset ?? 0)
     const head = Math.min(offset + limit, RECORD_SCOPE_SCAN_CAP)
     const names = await this.archiveNames(ids)
-    const pages: Array<TaskScoped<EvidenceQueryResult>> = await Promise.all(ids.map(async (taskId) => ({
+    const pages: Array<TaskScoped<EvidenceQueryResult>> = await Promise.all(ids.map(async taskId => ({
       taskId,
       archiveName: names.get(taskId) ?? '',
       result: await this.readPackageHead(taskId, spec, head, signal),
@@ -1874,7 +1953,7 @@ export class BcpDataService extends Service {
       const step = Math.min(200, head - taken)
       last = await this.queryRecords(taskId, { ...spec, limit: step, offset: taken }, signal)
       total = Number(last.total) || 0
-      truncated = truncated || last.truncated === true
+      truncated = truncated ||  last.truncated
       const batch = last.rows ?? []
       rows.push(...batch)
       taken += batch.length
@@ -1914,7 +1993,7 @@ export class BcpDataService extends Service {
     if (rest.length === 0) return await this.recordStats(primary, spec, signal)
     const names = await this.archiveNames(ids)
     const groupBy = spec.group_by ?? 'module'
-    const pages: Array<TaskScoped<EvidenceStatsResult>> = await Promise.all(ids.map(async (taskId) => ({
+    const pages: Array<TaskScoped<EvidenceStatsResult>> = await Promise.all(ids.map(async taskId => ({
       taskId,
       archiveName: names.get(taskId) ?? '',
       result: await this.recordStats(taskId, spec, signal),
@@ -1956,7 +2035,7 @@ export class BcpDataService extends Service {
       } catch (error: unknown) {
         // A cancellation must not be swallowed as an empty library.
         if (signal?.aborted === true) throw error
-        return { taskId, page: { total: 0, clues: [] } as CluePage }
+        return { taskId, page: { total: 0, clues: [] } }
       }
     }))
 
@@ -2055,7 +2134,7 @@ export class BcpDataService extends Service {
   /** evicted 过滤后的快照视图（过滤本身 O(n)，n = 检材数，可忽略）。 */
   private visibleRows(): TaskSummary[] {
     if (this.evicted.size === 0) return this.rows
-    return this.rows.filter((row) => !this.evicted.has(row.task_id))
+    return this.rows.filter(row => !this.evicted.has(row.task_id))
   }
 
   /** 原子换快照：清 evicted（新扫描必然不含已删项）、刷新时间戳。 */
@@ -2064,7 +2143,7 @@ export class BcpDataService extends Service {
     // 还没看到它），而 seedTask 之后的这一次刷新会把刚导入的包从快照里冲掉，
     // 让界面上的新检材凭空消失 8 秒才回来。刚 seed 过的条目在宽限期内即使
     // fresh 里缺席也保留下来；fresh 里出现即交回权威数据。
-    const ids = new Set(fresh.map((row) => row.task_id))
+    const ids = new Set(fresh.map(row => row.task_id))
     const now = Date.now()
     const kept: TaskSummary[] = []
     for (const [id, at] of this.seeded) {
@@ -2073,7 +2152,7 @@ export class BcpDataService extends Service {
         continue
       }
       if (this.evicted.has(id)) continue
-      const row = this.rows.find((item) => item.task_id === id)
+      const row = this.rows.find(item => item.task_id === id)
       if (row !== undefined) kept.push(row)
     }
     this.rows = kept.length === 0 ? fresh : [...fresh, ...kept]
@@ -2116,7 +2195,7 @@ export class BcpDataService extends Service {
    * @param stub - the freshly imported task's summary.
    */
   private seedTask(stub: TaskSummary): void {
-    const rest = this.rows.filter((row) => row.task_id !== stub.task_id)
+    const rest = this.rows.filter(row => row.task_id !== stub.task_id)
     this.rows = [stub, ...rest]
     this.evicted.delete(stub.task_id)
     this.seeded.set(stub.task_id, Date.now())
@@ -2683,7 +2762,7 @@ export class BcpDataService extends Service {
     taskIds: readonly string[],
     code: string,
     signal?: AbortSignal,
-  ): Promise<RunCodeResult & { tasks?: Array<{ task_id: string, result: string, stdout: string, elapsed_ms: number }>, failed?: Array<{ task_id: string, message: string }> }> {
+  ): Promise<RunCodeResult & { tasks?: Array<{ task_id: string; result: string; stdout: string; elapsed_ms: number }>; failed?: Array<{ task_id: string; message: string }> }> {
     const ids = BcpDataService.splitScope(taskIds)
     const [primary, ...rest] = ids
     if (primary === undefined) {
@@ -2691,8 +2770,8 @@ export class BcpDataService extends Service {
     }
     if (rest.length === 0) return await this.runCode(primary, code, signal)
     const names = await this.archiveNames(ids)
-    const slices: Array<{ task_id: string, result: string, stdout: string, elapsed_ms: number }> = []
-    const failed: Array<{ task_id: string, message: string }> = []
+    const slices: Array<{ task_id: string; result: string; stdout: string; elapsed_ms: number }> = []
+    const failed: Array<{ task_id: string; message: string }> = []
     for (const taskId of ids) {
       if (signal?.aborted === true) {
         throw new EngineError({ code: 'cancelled', message: '代码执行已取消。' })
@@ -2761,7 +2840,7 @@ export class BcpDataService extends Service {
   }
 
   /** The clues behind one graph node, pulled by (task, id) across packages. */
-  async cluesByIds(refs: { task: string, id: number }[]): Promise<GraphClue[]> {
+  async cluesByIds(refs: { task: string; id: number }[]): Promise<GraphClue[]> {
     const engine = await this.ensureEngine()
     const result = await engine.request({ op: 'cluesByIds', refs }) as { clues: GraphClue[] }
     return result.clues ?? []

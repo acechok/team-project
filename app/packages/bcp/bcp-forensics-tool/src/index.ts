@@ -13,9 +13,9 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { toBcpError } from '@deepseek-ai/dsh-bcp-data-service'
 import type {
-  BcpError, BuildChainRequest, BuildChainResult, ClueConfidence, CluePage,
-  ClueStatus, CorroborateResult, EvidenceQueryCondition, EvidenceQueryResult, EvidenceQuerySpec,
-  EvidenceStatsResult, EvidenceStatsSpec, ExportReportResult, KbPage, KbScope, PriorWork, SavedClue,
+  BcpError, BuildChainRequest, BuildChainResult, CluePage,
+  CorroborateResult, EvidenceQueryCondition, EvidenceQueryResult,
+  EvidenceStatsResult, ExportReportResult, KbPage, PriorWork, SavedClue,
   EntityLinkResult, EventWindowResult, MoneyFlowResult, NetworkMiningResult, AnomalyScanResult,
   TermMineResult, GroupSendersResult,
   PivotSpec, PivotResult, AnomalyDetectSpec, AnomalyDetectResult, TimeSeriesSpec, TimeSeriesResult,
@@ -152,11 +152,11 @@ const EXPORT_REPORT_DESCRIPTION =
 
 const CORROBORATE_DESCRIPTION =
   'Sweep one event hint (person, account, amount, place, phrase) across EVERY data family of a package '
-  '(chat, SMS, calls, transfers, contacts, location, media, browser, apps) and return a corroboration '
-  'matrix: which families have hits, which are SILENT. Silence on a present family is exclusionary '
-  'evidence - report it in the chain summary so the reviewer sees what was checked and found empty, '
-  'not just what was found. Run this for each event node BEFORE bcp_build_chain; for 串并案 call it '
-  'per package and compare matrices. 1-6 keywords; narrow with since/until when the hint has a time window.'
+'(chat, SMS, calls, transfers, contacts, location, media, browser, apps) and return a corroboration '
+'matrix: which families have hits, which are SILENT. Silence on a present family is exclusionary '
+'evidence - report it in the chain summary so the reviewer sees what was checked and found empty, '
+'not just what was found. Run this for each event node BEFORE bcp_build_chain; for 串并案 call it '
+'per package and compare matrices. 1-6 keywords; narrow with since/until when the hint has a time window.'
 
 const KB_SEARCH_DESCRIPTION =
   'Search the reference knowledge base for interpretation aid: slang meanings, criminal-law summaries, '
@@ -302,7 +302,7 @@ export function coerceStringArray(value: unknown): string[] | undefined {
     try {
       const parsed: unknown = JSON.parse(text)
       if (Array.isArray(parsed) && parsed.every(item => typeof item === 'string')) {
-        return (parsed as string[]).filter(item => item !== '')
+        return (parsed).filter(item => item !== '')
       }
       // 非全 string 的数组按解析失败处理，走分隔符降级。
     } catch { /* not JSON - fall through to separator split */ }
@@ -593,7 +593,7 @@ function registerBcpTools(ctx: Context): void {
         const page = await ctx.bcp.scopedQueryClues(narrowed, {
           ...(args.clue_type === undefined ? {} : { type: args.clue_type }),
           ...(args.grade === undefined ? {} : { grade: args.grade }),
-          ...(args.status === undefined ? {} : { status: args.status as ClueStatus }),
+          ...(args.status === undefined ? {} : { status: args.status }),
           ...(args.keyword === undefined ? {} : { q: args.keyword }),
           ...(args.record_id === undefined ? {} : { record_id: args.record_id }),
           ...(args.min_grade === undefined ? {} : { min_grade: args.min_grade }),
@@ -728,7 +728,7 @@ function registerBcpTools(ctx: Context): void {
         const saved = await ctx.bcp.scopedSaveClue(scope, {
           type: args.type,
           evidence: args.evidence,
-          confidence: args.confidence as ClueConfidence,
+          confidence: args.confidence,
           // 容错取值：裸字符串 id 列表在这里被纠正；coerce 失败保留原值让 schema 报原始错。
           record_ids: coerceStringArray(args.record_ids) ?? args.record_ids,
           // 会话里的 agent 与人工录入要能区分：线索库按 direction 分组展示，
@@ -748,7 +748,7 @@ function registerBcpTools(ctx: Context): void {
           ...(exec.agent === undefined ? {} : { session_id: String(exec.agent.session.id) }),
           ...(args.source === undefined ? {} : { source: args.source }),
           ...(args.rationale === undefined ? {} : { rationale: args.rationale }),
-          ...(args.status === undefined ? {} : { status: args.status as ClueStatus }),
+          ...(args.status === undefined ? {} : { status: args.status }),
           ...(args.dry_run === undefined ? {} : { dry_run: args.dry_run }),
         })
         // 预检响应没有 clue 字段，原样透传（schema 走 oneOf 分支）。
@@ -845,7 +845,7 @@ function registerBcpTools(ctx: Context): void {
       if (exec.signal.aborted) return { code: 'cancelled', message: 'bcp_retire_clue was cancelled.' }
       try {
         const saved = await ctx.bcp.retireClue(taskId, Number(args.clue_id), args.reason, {
-          ...(args.action === undefined ? {} : { action: args.action as 'retire' | 'restore' }),
+          ...(args.action === undefined ? {} : { action: args.action }),
           ...(args.superseded_by === undefined ? {} : { supersededBy: Number(args.superseded_by) }),
         })
         return { ...saved, clue: toolClue(saved.clue) }
@@ -1021,7 +1021,7 @@ function registerBcpTools(ctx: Context): void {
       try {
         return await ctx.bcp.kbSearch({
           query: args.query,
-          ...(args.scope === undefined ? {} : { scope: args.scope as KbScope }),
+          ...(args.scope === undefined ? {} : { scope: args.scope }),
           ...(args.limit === undefined ? {} : { limit: args.limit }),
         })
       } catch (error: unknown) {
@@ -1601,7 +1601,7 @@ function registerBcpTools(ctx: Context): void {
           ...(args.columns === undefined ? {} : { columns: coerceStringArray(args.columns) ?? args.columns }),
           ...(args.order === undefined
             ? {}
-            : { order: args.order as NonNullable<EvidenceQuerySpec['order']> }),
+            : { order: args.order }),
           ...(args.limit === undefined ? {} : { limit: args.limit }),
           ...(args.offset === undefined ? {} : { offset: args.offset }),
         }, exec.signal)
@@ -1674,7 +1674,7 @@ function registerBcpTools(ctx: Context): void {
         return await ctx.bcp.scopedRecordStats(narrowed, {
           ...(args.group_by === undefined
             ? {}
-            : { group_by: args.group_by as NonNullable<EvidenceStatsSpec['group_by']> }),
+            : { group_by: args.group_by }),
           ...(args.module_code === undefined ? {} : { module_code: args.module_code }),
           ...(args.keyword === undefined ? {} : { keyword: args.keyword }),
           ...(args.since === undefined ? {} : { since: args.since }),
@@ -1812,4 +1812,21 @@ function registerBcpTools(ctx: Context): void {
  */
 export function apply(ctx: Context): void {
   ctx.inject(['bcp'], (bcpCtx) => { registerBcpTools(bcpCtx) })
+  // Persistent expert guidance: bound per session and rendered into the system
+  // prompt on every assembly. Switching an expert only updates the session
+  // binding (POST /bcp/api/experts/bind) — this section never sends a message,
+  // so the transcript, history and confirmed clues survive a switch untouched.
+  ctx.inject(['systemPrompt', 'bcp'], (scope) => {
+    scope.effect(() => scope.systemPrompt.section({
+      name: 'bcp:expert-guidance',
+      // After the deployment persona prefix (0), before plan policy (500): the
+      // specialist is part of the analysis identity/stance for this session.
+      order: 100,
+      text: (context) => {
+        const sessionId = context.agent?.session?.id
+        if (sessionId === undefined) return ''
+        return scope.bcp.expertGuidanceForSession(sessionId)
+      },
+    }), 'bcp.expertGuidance')
+  })
 }

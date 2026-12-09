@@ -144,12 +144,12 @@ export class ModelConfigStore {
   }
 
   /** The profiles ordinary users may pick (no keys at all; vision excluded). */
-  listSelectable(): { id: string, name: string, model: string }[] {
+  listSelectable(): { id: string; name: string; model: string }[] {
     return [...this.profiles.values()]
       .filter(isAnalysis)
-      .filter((p) => p.enabled)
+      .filter(p => p.enabled)
       .sort((a, b) => a.created_at.localeCompare(b.created_at))
-      .map((p) => ({ id: p.id, name: p.name, model: p.model }))
+      .map(p => ({ id: p.id, name: p.name, model: p.model }))
   }
 
   /**
@@ -159,7 +159,7 @@ export class ModelConfigStore {
    */
   visionProfile(): ModelProfile | undefined {
     return [...this.profiles.values()]
-      .filter((p) => p.role === 'vision' && p.enabled)
+      .filter(p => p.role === 'vision' && p.enabled)
       .sort((a, b) => a.created_at.localeCompare(b.created_at))[0]
   }
 
@@ -170,7 +170,7 @@ export class ModelConfigStore {
       if (named !== undefined && named.enabled) return named
     }
     if (this.defaultId.length > 0) return this.profiles.get(this.defaultId)
-    return [...this.profiles.values()].find((p) => p.enabled)
+    return [...this.profiles.values()].find(p => p.enabled)
   }
 
   /** Current default id (may be empty = engine falls back to engineEnv). */
@@ -249,8 +249,8 @@ export class ModelConfigStore {
     // A profile that just became vision (or got disabled) can no longer be
     // the analysis default — hand the pointer to another enabled analysis
     // profile so ordinary users never land on a vision endpoint.
-    if ((record.role === 'vision' || record.enabled === false) && this.defaultId === record.id) {
-      this.defaultId = [...this.profiles.values()].find((p) => isAnalysis(p) && p.enabled && p.id !== record.id)?.id ?? ''
+    if ((record.role === 'vision' || ! record.enabled) && this.defaultId === record.id) {
+      this.defaultId = [...this.profiles.values()].find(p => isAnalysis(p) && p.enabled && p.id !== record.id)?.id ?? ''
     }
     record.updated_at = new Date().toISOString()
     this.persist()
@@ -262,7 +262,7 @@ export class ModelConfigStore {
     if (this.profiles.get(profileId) === undefined) return { error: '模型配置不存在' }
     this.profiles.delete(profileId)
     if (this.defaultId === profileId) {
-      this.defaultId = [...this.profiles.values()].find((p) => isAnalysis(p) && p.enabled)?.id ?? ''
+      this.defaultId = [...this.profiles.values()].find(p => isAnalysis(p) && p.enabled)?.id ?? ''
     }
     this.persist()
     return { ok: true }
@@ -320,8 +320,8 @@ function checkNumber(value: unknown, key: keyof typeof TUNING_LIMITS): string {
  * must land inside its bounds.
  */
 export function parseTuning(input: Record<string, unknown>):
-  { temperature?: number, maxTokens?: number, contextLength?: number, timeout?: number } | { error: string } {
-  const out: { temperature?: number, maxTokens?: number, contextLength?: number, timeout?: number } = {}
+  { temperature?: number; maxTokens?: number; contextLength?: number; timeout?: number } | { error: string } {
+  const out: { temperature?: number; maxTokens?: number; contextLength?: number; timeout?: number } = {}
   const wireToKey: Record<string, keyof typeof TUNING_LIMITS> = {
     temperature: 'temperature',
     maxTokens: 'maxTokens',
@@ -362,7 +362,7 @@ function validateInput(input: ProfileInput): string | undefined {
 /** Apply optional tuning fields onto a record; blank/null clears to the engine default. */
 function applyTuning(record: ModelProfile, input: Partial<ProfileInput> & { enabled?: boolean }): void {
   const mutable = record as unknown as Record<string, unknown>
-  const pairs: Array<{ wire: 'temperature' | 'maxTokens' | 'contextLength' | 'timeout', store: 'temperature' | 'max_tokens' | 'context_length' | 'timeout' }> = [
+  const pairs: Array<{ wire: 'temperature' | 'maxTokens' | 'contextLength' | 'timeout'; store: 'temperature' | 'max_tokens' | 'context_length' | 'timeout' }> = [
     { wire: 'temperature', store: 'temperature' },
     { wire: 'maxTokens', store: 'max_tokens' },
     { wire: 'contextLength', store: 'context_length' },

@@ -130,9 +130,9 @@ class SubprocessEngineClient implements EngineClient {
       throw new Error('bcp engine: the managed child did not expose a duplex stdio channel.')
     }
     this.stdin = stdin
-    this.framer = new LineFramer(line => this.onLine(line))
+    this.framer = new LineFramer((line) =>{  this.onLine(line) })
     stdout.setEncoding('utf8')
-    stdout.on('data', (chunk: string) => this.framer.push(chunk))
+    stdout.on('data', (chunk: string) =>{  this.framer.push(chunk) })
     // Writing into a pipe whose reader is already gone (child crashed between
     // the alive check above and this write) raises EPIPE. With no listener the
     // 'error' event escapes as an uncaught exception and takes the whole host
@@ -146,8 +146,8 @@ class SubprocessEngineClient implements EngineClient {
       this.failAll(error)
     }
     void handle.done.then(
-      () => died(new EngineError({ code: 'engine_unavailable', message: 'The BCP engine process exited.' })),
-      (error: unknown) => died(error instanceof Error ? error : new Error(String(error))),
+      () =>{  died(new EngineError({ code: 'engine_unavailable', message: 'The BCP engine process exited.' })) },
+      (error: unknown) =>{  died(error instanceof Error ? error : new Error(String(error))) },
     )
   }
 

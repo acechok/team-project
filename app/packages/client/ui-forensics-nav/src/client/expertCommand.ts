@@ -3,13 +3,14 @@
  * panel, built on the Host's popupSelect command surface (no custom overlay,
  * no changes to ui-conversation).
  *
- * The command registers client-side and is available **only while the
- * forensics analysis panel is active**, so an ordinary conversation never
- * sees it. Its option list is served from `/bcp/api/experts` (read-open to all
- * signed-in seats), with the conversation's current expert marked active and
- * a leading 「通用研判」row to unbind. The pick either binds the current blank
- * conversation (the「空对话自选」path the investigator asked for) or opens a
- * new conversation under that expert (the「存量对话不重注入」rule).
+ * Registers client-side, available **only while the forensics analysis panel
+ * is active**, so an ordinary conversation never sees it. The option list is
+ * served from `/bcp/api/experts` (read-open to all signed-in seats); the
+ * conversation's current expert is marked active and a leading「通用研判」row
+ * unbinds. Picking an expert **binds it in place** — client localStorage for
+ * the chip plus a same-origin POST to `/bcp/api/experts/bind` so the Host's
+ * system-prompt section picks it up on the next agent step. No message is
+ * sent, no new conversation is created, and the full transcript is kept.
  * @module @deepseek-ai/dsh-client-ui-forensics-nav/expertCommand
  */
 
@@ -20,17 +21,12 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { CommandUiContract, SelectOption } from '@deepseek-ai/dsh-client-ui-commands/client'
 import type { ClientSessionContext } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { IconDataOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import {
-  bindExpertAndStart, bindExpertToSession, boundExpertOf, createCaseConversation,
-  type ExpertSeed,
-} from './agent.ts'
-import { getAnalysisCaseId } from './bridge.ts'
+import { bindExpertToSession, boundExpertOf } from './agent.ts'
 import type { ForensicsLocaleKey } from './locales.ts'
 
 /** A catalogue row as returned by the experts API. */
-interface ExpertRow {
+export interface ExpertRow {
   id: string
   name: string
   profession: string
@@ -39,13 +35,18 @@ interface ExpertRow {
   promptMd: string
   match: { moduleFamilies: string[], keywords: string[] }
   builtin: boolean
+  /** Auto-distill-on-session-end flag (management panel toggle). */
+  autoIngest?: boolean
+  /** Pending (unconfirmed) auto-distilled candidates in this expert's pool. */
+  pendingCount?: number
 }
 
 /** Short-lived catalogue cache: a new admin-created expert shows up within 5 s. */
 const CATALOGUE_TTL_MS = 5000
 let catalogueCache: { at: number, rows: ExpertRow[] } | undefined
 
-async function catalogue(): Promise<ExpertRow[]> {
+/** Fetch (with a short cache) the expert catalogue; shared with the composer chip. */
+export async function expertCatalogue(): Promise<ExpertRow[]> {
   if (catalogueCache !== undefined && Date.now() - catalogueCache.at < CATALOGUE_TTL_MS) {
     return catalogueCache.rows
   }
@@ -64,29 +65,6 @@ async function catalogue(): Promise<ExpertRow[]> {
   } catch {
     return catalogueCache?.rows ?? []
   }
-}
-
-function seedOf(row: ExpertRow): ExpertSeed {
-  return { id: row.id, name: row.name, profession: row.profession, promptMd: row.promptMd }
-}
-
-/** Whether a Session has no turns yet — the only case we may bind in place. */
-function isBlank(ctx: ClientContext, sessionId: SessionId): boolean {
-  try {
-    const state = ctx.sessions.list.getSnapshot().byId[sessionId]
-    return state?.blank === true
-  } catch {
-    return false
-  }
-}
-
-/** Labels of the case's current scope, for the seed subject line. */
-function scopeLabels(): string[] {
-  // The analysis scope lives in the panel's own store (bridge/useAnalysisScope);
-  // reading it here would couple the command to a React hook. The seed subject
-  // falls back to 「当前检材」 when no labels are supplied — the tools still
-  // bind the real scope server-side, so the analysis is never mis-scoped.
-  return []
 }
 
 /**
@@ -119,7 +97,7 @@ export function registerExpertCommand(ctx: ClientContext, t: (key: ForensicsLoca
           noResults: t('expertNoResult' as ForensicsLocaleKey),
         }),
         options: async (session: ClientSessionContext) => {
-          const rows = await catalogue()
+          const rows = await expertCatalogue()
           const bound = boundExpertOf(session.sessionId)
           const general: SelectOption = {
             id: '__general__',
@@ -139,35 +117,19 @@ export function registerExpertCommand(ctx: ClientContext, t: (key: ForensicsLoca
         onSelect: async (option: SelectOption, session: ClientSessionContext) => {
           const sid = session.sessionId
           if (option.id === '__general__') {
-            // Unbind only: the conversation keeps its transcript untouched.
+            // Unbind in place: no message, no new conversation — history kept.
             bindExpertToSession(sid, undefined)
             return
           }
-          const rows = await catalogue()
+          if (boundExpertOf(sid) === option.id) return
+          const rows = await expertCatalogue()
           const row = rows.find(item => item.id === option.id)
           if (row === undefined) return
-          if (boundExpertOf(sid) === row.id) return
-          const labels = scopeLabels()
-          if (isBlank(ctx, sid)) {
-            // Fresh/blank conversation: bind here and send the opening seed.
-            await bindExpertAndStart(ctx, sid, seedOf(row), labels)
-            return
-          }
-          // Non-blank conversation: a new thread under this expert, so the
-          // existing context is never re-seeded (不静默替换/不重注入).
-          const caseId = getAnalysisCaseId()
-          const stamp = new Date()
-          const title = `${row.name} · ${stamp.getMonth() + 1}/${stamp.getDate()} ${String(stamp.getHours()).padStart(2, '0')}:${String(stamp.getMinutes()).padStart(2, '0')}`
-          const created = await createCaseConversation(ctx, caseId, title, () => {
-            try { scope.layout.selectPanel('ai-analysis' as Parameters<typeof scope.layout.selectPanel>[0]) } catch { /* best effort */ }
-          })
-          if (created) {
-            // createCaseConversation opens the session; read the main view id
-            // to write the binding on the fresh thread it just created.
-            const state = ctx.sessions.list.getSnapshot()
-            const current = state.ids.find(id => (state.byId[id]?.retainedBy.mainView ?? 0) > 0)
-            if (current !== undefined) bindExpertToSession(current, row.id)
-          }
+          // In-place bind: client localStorage (chip) + Host system-prompt
+          // section (via /bcp/api/experts/bind). Sends no message, starts no
+          // run, creates no conversation — the investigator types or presses
+          // 研判 to begin. Silent switch, <1 s, full transcript preserved.
+          bindExpertToSession(sid, row.id)
         },
       },
     }), 'forensics-nav: /expert contribution')

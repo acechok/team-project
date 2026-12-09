@@ -40,14 +40,14 @@ export interface MirrorOutcome {
 }
 
 /** One path op as settings.mutate accepts it. */
-type PathOp = { op: 'set', path: readonly string[], value: unknown } | { op: 'unset', path: readonly string[] }
+type PathOp = { op: 'set'; path: readonly string[]; value: unknown } | { op: 'unset'; path: readonly string[] }
 
 /** The seams the mirror needs; every one is optional at runtime. */
 export interface MirrorHost {
   settings?: {
     update(ns: string, patch: object, expectedRevision?: number): Promise<void>
     mutate(ns: string, ops: readonly PathOp[], expectedRevision?: number): Promise<void>
-    describe?(): { ns: string, value?: unknown }[]
+    describe?(): { ns: string; value?: unknown }[]
   }
   credentials?: {
     set(ref: CredentialRef, value: string): Promise<void>
@@ -84,7 +84,7 @@ function seamsOf(ctx: Context): MirrorHost {
 async function ensureSeamsReady(ctx: Context, attempts = 10, delayMs = 1_500): Promise<MirrorHost> {
   let seams = seamsOf(ctx)
   for (let remaining = attempts; (seams.settings === undefined || seams.credentials === undefined) && remaining > 0; remaining -= 1) {
-    await new Promise((resolve) => setTimeout(resolve, delayMs))
+    await new Promise(resolve => setTimeout(resolve, delayMs))
     seams = seamsOf(ctx)
   }
   return seams
@@ -116,7 +116,7 @@ function displayNameOf(name: string, model: string): string {
 export async function syncSessionModels(
   ctx: Context,
   profiles: ModelConfigStore,
-  baseRoute?: { baseUrl: string, model: string, keyEnv: string, contextWindow?: number, maxTokens?: number },
+  baseRoute?: { baseUrl: string; model: string; keyEnv: string; contextWindow?: number; maxTokens?: number },
 ): Promise<MirrorOutcome> {
   // Startup fires this before the host's settings/credentials plugins have
   // necessarily started; admin CRUD fires it against a settled host. Both go
@@ -129,11 +129,11 @@ export async function syncSessionModels(
     const raw = profiles.listRaw()
     // Vision profiles feed the engine's media description queue, not chat:
     // mirroring them would put a vision endpoint in the session model list.
-    const enabled = raw.filter((p) => p.enabled && p.role !== 'vision')
+    const enabled = raw.filter(p => p.enabled && p.role !== 'vision')
     // Routes currently present in settings under our prefix, so removals and
     // disables can be expressed as a diff instead of a blind rewrite.
     const described = settingsDescribeRoutes(settings)
-    const desired = new Map<string, { baseUrl: string, model: string, name: string, keyRef: string, maxTokens: number, contextWindow: number }>()
+    const desired = new Map<string, { baseUrl: string; model: string; name: string; keyRef: string; maxTokens: number; contextWindow: number }>()
     if (baseRoute !== undefined && baseRoute.baseUrl.length > 0 && baseRoute.model.length > 0) {
       // The deployment default keeps its fixed route key; its key material
       // resolves through the launch environment (config.cmd injects it), not
@@ -240,7 +240,7 @@ function settingsDescribeRoutes(settings: NonNullable<MirrorHost['settings']>): 
   const routes = new Map<string, { apiKeyEnv?: string }>()
   if (typeof settings.describe !== 'function') return routes
   try {
-    const descriptor = settings.describe().find((entry) => entry.ns === PI_AI_NS)
+    const descriptor = settings.describe().find(entry => entry.ns === PI_AI_NS)
     const providers = (descriptor?.value as { providers?: Record<string, { apiKeyEnv?: string }> } | undefined)?.providers
     if (providers === undefined || providers === null) return routes
     for (const [key, profile] of Object.entries(providers)) {
@@ -252,8 +252,8 @@ function settingsDescribeRoutes(settings: NonNullable<MirrorHost['settings']>): 
 
 /** The agent-default-model seam, duck-typed to avoid a hard dependency. */
 interface DefaultModelSeam {
-  currentSelection(): { provider: string, model: string, reasoningEffort?: string }
-  saveSelection(next: { provider: string, model: string, reasoningEffort?: string }): Promise<void>
+  currentSelection(): { provider: string; model: string; reasoningEffort?: string }
+  saveSelection(next: { provider: string; model: string; reasoningEffort?: string }): Promise<void>
 }
 
 /** Routes with their selectable model ids, for validating the default model. */
@@ -261,13 +261,13 @@ function settingsDescribeProvidersWithModels(settings: NonNullable<MirrorHost['s
   const routes = new Map<string, string[]>()
   if (typeof settings.describe !== 'function') return routes
   try {
-    const descriptor = settings.describe().find((entry) => entry.ns === PI_AI_NS)
+    const descriptor = settings.describe().find(entry => entry.ns === PI_AI_NS)
     const providers = (descriptor?.value as { providers?: Record<string, { models?: Array<{ id?: string }> }> } | undefined)?.providers
     if (providers === undefined || providers === null) return routes
     for (const [key, profile] of Object.entries(providers)) {
       const models = (profile?.models ?? [])
-        .map((m) => typeof m?.id === 'string' ? m.id : '')
-        .filter((id) => id.length > 0)
+        .map(m => typeof m?.id === 'string' ? m.id : '')
+        .filter(id => id.length > 0)
       routes.set(key, models)
     }
   } catch { /* describe is best-effort */ }
@@ -296,7 +296,7 @@ export async function ensureSessionDefaultModel(ctx: Context): Promise<MirrorOut
     settings = seams.settings
     def = ctx.get('agentDefaultModel') as DefaultModelSeam | undefined
     if (settings !== undefined && def !== undefined) break
-    await new Promise((resolve) => setTimeout(resolve, 1_500))
+    await new Promise(resolve => setTimeout(resolve, 1_500))
   }
   if (settings === undefined || def === undefined) return { ok: true }
   try {

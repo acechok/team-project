@@ -1,6 +1,6 @@
 ﻿# verify.ps1 - BCP forensics suite full regression pipeline (zero manual steps)
 # Usage:  powershell -NoProfile -ExecutionPolicy Bypass -File verify.ps1
-# Params: [-TaskId 69d30ba3] [-OxlintBaseline 481] [-SkipHttp] [-Token <launch token>]
+# Params: [-TaskId 69d30ba3] [-OxlintBaseline 160] [-SkipHttp] [-Token <launch token>]
 # Checks: tsc x2, vitest, py_compile, lib bundle markers, oxlint baseline,
 #         py static calls (AST), HTTP smoke (token -> login -> clue dry_run -> zero-write)
 # Token 口径（2026-12-01 修正）：启动 token 是每次服务启动随机的（日志
@@ -9,7 +9,8 @@
 # 汇总提示「需带 -Token 或用一体化脚本喂真实 token」，不计入 FAIL。
 param(
   [string]$TaskId = "69d30ba3",
-  [int]$OxlintBaseline = 481,
+  # 2026-12-08: oxlint --fix 清理全部可自动修复项后总量 481 -> 152，基线同步收紧。
+  [int]$OxlintBaseline = 160,
   [switch]$SkipHttp,
   [string]$Token = "",
   [string]$AuthUser = "admin",

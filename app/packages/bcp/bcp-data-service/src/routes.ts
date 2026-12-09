@@ -12,7 +12,7 @@ import { closeSync, createReadStream, mkdirSync, openSync, readSync, statSync, a
 import type { ReadStream } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +22,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { EngineError } from './engine.ts'
 import { CaseError } from './cases.ts'
-import type { ExpertStore } from './experts.ts'
+import type { ExpertResult, ExpertStore } from './experts.ts'
+import { renderExpertGuidance } from './expert-guidance.ts'
 
 // ── 业务版本号（单一真源）──────────────────────────────────────────────────
 // 部署/验收以这常量为准：页面上的版本号（登录页 .foot、侧栏身份行）都从
@@ -43,8 +44,8 @@ import { syncSessionModels, removeSessionModel } from './session-model-mirror.ts
  * initial title; `setTitle` renames an existing registration.
  */
 interface WorkspaceRegistrySeam {
-  resolveByPath(path: string): Promise<{ id: string, path: string, title: string } | undefined>
-  create(path: string, title?: string): Promise<{ id: string, path: string, title: string }>
+  resolveByPath(path: string): Promise<{ id: string; path: string; title: string } | undefined>
+  create(path: string, title?: string): Promise<{ id: string; path: string; title: string }>
 }
 
 /**
@@ -85,6 +86,7 @@ function audit(
   }
 }
 import type { ModelConfigStore, UserStore } from './index.ts'
+import { deriveKnowledgeCandidates } from './llm.ts'
 import { parseTuning } from './model-config.ts'
 import type { ModelProfile } from './model-config.ts'
 import type {
@@ -166,7 +168,7 @@ export interface EvidenceCenterSource {
    * `runningSince` (epoch ms) is optional too: the endpoint falls back to
    * omitting it, so an older host's shape stays valid.
    */
-  importQueueState?(): { running: string | null, queued: number, runningSince?: number | null }
+  importQueueState?(): { running: string | null; queued: number; runningSince?: number | null }
   /**
    * P0-8: workspace footprint + free space, as `GET /bcp/api/stats`. Optional
    * so older hosts (tests, tooling) keep satisfying the interface — the
@@ -178,6 +180,12 @@ export interface EvidenceCenterSource {
   bindTasks(sessionId: string, taskIds: readonly string[], caseId?: string, owner?: string): void
   /** The account that claimed this session binding, when one did. */
   ownerForSession(sessionId: string): string | undefined
+  /** Bind (or unbind, with an empty id) a case-type expert to a session; prompt-only. */
+  bindExpertToSession(sessionId: string, expertId: string | undefined, owner?: string): void
+  /** The expert id bound to a session, if any. */
+  boundExpertId(sessionId: string): string | undefined
+  /** Rendered guidance text for a session's bound expert ('' when unbound). */
+  expertGuidanceForSession(sessionId: string): string
   /** The case a Session's binding is filed under (跨案防线用). */
   caseForSession(sessionId: string): string | undefined
   /** The case one parsed package is attached to (跨案防线反推用). */
@@ -202,7 +210,7 @@ export interface EvidenceCenterSource {
   /** Delete one parsed package permanently (db + cache + report) and detach it. */
   deleteTask(taskId: string): Promise<void>
   /** Directory to root one case's Workspace at, created on demand. */
-  caseWorkspace(caseId?: string): { caseId?: string, title: string, path: string }
+  caseWorkspace(caseId?: string): { caseId?: string; title: string; path: string }
   /**
    * Root of the per-task package cache (`<uploads>/task_<id>/…`). Read-only:
    * the media route resolves one relative path under it and streams the file.
@@ -223,7 +231,7 @@ export interface EvidenceCenterSource {
   /** Batch record summaries (time/module/excerpt) for the evidence column. */
   recordSummaries(
     taskId: string, recordIds: readonly string[],
-  ): Promise<Record<string, { time: string, module_label: string, excerpt: string }>>
+  ): Promise<Record<string, { time: string; module_label: string; excerpt: string }>>
   /** Aggregate one task or module for the page's overview cards and charts. */
   recordStats(taskId: string, spec: EvidenceStatsSpec): Promise<EvidenceStatsResult>
   /** Aggregate several packages into one distribution for a 串并案 scope. */
@@ -274,7 +282,7 @@ export interface EvidenceCenterSource {
   /** Review-ready report assembled from the clue library of these packages. */
   composeReport(taskIds: string[], minGrade?: '' | 'A' | 'AB'): Promise<ReportResult>
   /** Clues behind one graph node, pulled by (task, id) across packages. */
-  cluesByIds(refs: { task: string, id: number }[]): Promise<GraphClue[]>
+  cluesByIds(refs: { task: string; id: number }[]): Promise<GraphClue[]>
   exportReport(request: ExportReportRequest): Promise<ExportReportResult>
   reportFile(taskId: string, reportId: string, format: 'markdown' | 'json' | 'html'): Promise<ReportFile>
   // 旧跑批接口（startAnalysis/status/analysisQueue/cancel/analysisReport）
@@ -361,7 +369,7 @@ function sendMethodNotAllowed(res: ServerResponse, allow: 'GET' | 'POST'): void 
 }
 
 /** Request path and query; `String` keeps node's guaranteed `url` narrow. */
-function splitUrl(req: IncomingMessage): { pathname: string, params: URLSearchParams } {
+function splitUrl(req: IncomingMessage): { pathname: string; params: URLSearchParams } {
   const url = new URL(String(req.url), 'http://localhost')
   return { pathname: url.pathname, params: url.searchParams }
 }
@@ -470,7 +478,7 @@ interface FsListing {
   path: string
   /** Parent directory, empty when this is a root. */
   parent: string
-  roots: { label: string, path: string }[]
+  roots: { label: string; path: string }[]
   entries: FsEntry[]
   /** True when the directory holds more entries than the listing cap. */
   truncated: boolean
@@ -484,9 +492,9 @@ const PACKAGE_EXTENSIONS = ['.zip', '.bcp', '.rar', '.7z', '.tar', '.gz', '.tgz'
 const FS_ENTRY_CAP = 500
 
 /** Drive roots on Windows, `/` elsewhere. */
-function filesystemRoots(): { label: string, path: string }[] {
+function filesystemRoots(): { label: string; path: string }[] {
   if (process.platform !== 'win32') return [{ label: '/', path: '/' }]
-  const roots: { label: string, path: string }[] = []
+  const roots: { label: string; path: string }[] = []
   for (let code = 65; code <= 90; code += 1) {
     const letter = String.fromCharCode(code)
     const path = `${letter}:\\`
@@ -541,7 +549,7 @@ async function listDirectory(requested: string, allowedRoots?: string[]): Promis
   // Ordinary users only see the evidence drop roots: outside them the listing
   // degrades to the first allowed root instead of disclosing host paths.
   const confined = allowedRoots !== undefined && allowedRoots.length > 0
-  if (confined && !allowedRoots.some((root) => underRoot(start, root))) {
+  if (confined && !allowedRoots.some(root => underRoot(start, root))) {
     const fallback = allowedRoots[0] ?? ''
     return buildListing(fallback, roots, allowedRoots)
   }
@@ -549,7 +557,7 @@ async function listDirectory(requested: string, allowedRoots?: string[]): Promis
 }
 
 /** Shared listing body so the confined fallback and the free path stay one shape. */
-async function buildListing(start: string, roots: { label: string, path: string }[], allowedRoots?: string[]): Promise<FsListing> {
+async function buildListing(start: string, roots: { label: string; path: string }[], allowedRoots?: string[]): Promise<FsListing> {
   const confined = allowedRoots !== undefined && allowedRoots.length > 0
   // Roots a user may jump to: admins get every drive; ordinary users get the
   // allowed roots only (drive labels would disclose host layout).
@@ -599,18 +607,18 @@ async function buildListing(start: string, roots: { label: string, path: string 
 
   // Only directories and evidence packages are actionable in the picker; the
   // rest would be dead rows.
-  let visible = entries.filter((entry) => entry.dir
-    || PACKAGE_EXTENSIONS.some((ext) => entry.name.toLowerCase().endsWith(ext)))
+  let visible = entries.filter(entry => entry.dir
+    || PACKAGE_EXTENSIONS.some(ext => entry.name.toLowerCase().endsWith(ext)))
   if (confined) {
     // A confined user may not navigate out through child directories either:
     // a junction pointing at C:\Users would reintroduce the whole-disk walk.
-    visible = visible.filter((entry) => !entry.dir
-      || allowedRoots!.some((root) => underRoot(entry.path, root)))
+    visible = visible.filter(entry => !entry.dir
+      || allowedRoots.some(root => underRoot(entry.path, root)))
   }
   const parent = dirname(directory)
   return {
     path: directory,
-    parent: parent === directory || (confined && !allowedRoots!.some((root) => underRoot(parent, root)))
+    parent: parent === directory || (confined && !allowedRoots.some(root => underRoot(parent, root)))
       ? ''
       : parent,
     roots: visibleRoots,
@@ -781,7 +789,10 @@ async function serveIndex(res: ServerResponse): Promise<void> {
       return
     }
   }
-  const etag = `"${(await stat(path)).mtimeMs.toString(36)}-${Buffer.byteLength(html).toString(36)}"`
+  // etag 必须跟着「注入指纹后的最终内容」走：只看 index.html 自身 mtime+长度时，
+  // 资产更新若新旧指纹字符串等长（很常见），etag 不变 → 304 → 浏览器继续用指向
+  // 已删除旧指纹脚本的缓存 HTML → 整页空白（线索库「定位原文」等无 cb 跳转首当其冲）。
+  const etag = `"h-${createHash('sha1').update(html).digest('hex').slice(0, 20)}"`
   res.setHeader('etag', etag)
   res.setHeader('cache-control', 'no-cache')
   if (res.req?.headers['if-none-match'] === etag) {
@@ -1072,7 +1083,7 @@ async function serveMedia(
   params: URLSearchParams,
 ): Promise<void> {
   const taskId = textParam(params, 'task')
-  if (/^[A-Za-z0-9_-]{1,64}$/u.test(taskId) === false) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/u.test(taskId)) {
     sendJson(res, 400, { error: { code: 'invalid_request', message: 'task is required' } })
     return
   }
@@ -1092,7 +1103,7 @@ async function serveMedia(
   const root = resolve(join(source.uploadsRoot(), `task_${taskId}`, 'media'))
   const target = resolve(join(root, rel))
   // Prefix check on the resolved path is the actual containment proof.
-  if (target !== root && target.startsWith(root + sep) === false) {
+  if (target !== root && ! target.startsWith(root + sep)) {
     sendJson(res, 403, { error: { code: 'forbidden', message: 'media path escapes the task root' } })
     return
   }
@@ -1569,7 +1580,7 @@ async function handleApi(
     // Admins keep unrestricted staging; everyone else imports from the
     // evidence drop roots only.
     if (user !== undefined && user.role !== 'admin'
-      && !importRoots(source).some((root) => underRoot(sourcePath, root))) {
+      && !importRoots(source).some(root => underRoot(sourcePath, root))) {
       audit('prepare.denied', user, { path: sourcePath })
       sendJson(res, 403, { error: { code: 'forbidden', message: '只允许从证据目录导入检材包，请把检材放入证据目录后重试' } })
       return
@@ -1897,7 +1908,7 @@ async function handleApi(
       // an OK reply. Surface it as a real HTTP failure so the page shows the
       // actual reason（模型调用失败：…）instead of a generic transport error.
       if (out !== null && typeof out === 'object' && 'error' in out) {
-        const legacy = out as { error?: unknown, detail?: unknown }
+        const legacy = out as { error?: unknown; detail?: unknown }
         const detail = typeof legacy.detail === 'string' && legacy.detail.length > 0
           ? legacy.detail
           : '模型未返回内容（未配置研判模型或调用失败）'
@@ -1952,7 +1963,7 @@ async function handleApi(
         // caseId 直接拼进 mkdir 路径：必须 (a) 形状合法挡住 `../` 穿越，
         // (b) 真实存在于案件注册表且调用者可见——否则任何登录账号都能
         // 在服务器任意位置 `mkdirSync` 目录并拿到绝对路径回显。
-        if (/^[A-Za-z0-9_-]{1,64}$/u.test(caseId) === false) {
+        if (!/^[A-Za-z0-9_-]{1,64}$/u.test(caseId)) {
           throw new CaseError('invalid_request', 'caseId 格式不合法')
         }
         await assertCaseVisible(source, user, caseId)
@@ -2306,27 +2317,27 @@ async function handleApi(
 
   // Node drill-down of the graph: `refs=task:id,task:id` across packages.
   if (req.method === 'GET' && endpoint === 'clueRefs') {    const refs = (params.get('refs') ?? '')
-      .split(',')
-      .map((pair) => {
-        const at = pair.lastIndexOf(':')
-        if (at <= 0) return undefined
-        const id = Number(pair.slice(at + 1))
-        if (!Number.isInteger(id) || id <= 0) return undefined
-        return { task: pair.slice(0, at).trim(), id }
-      })
-      .filter((ref): ref is { task: string, id: number } => ref !== undefined)
-    if (refs.length === 0) {
-      sendJson(res, 200, { clues: [] })
-      return
-    }
-    try {
-      await assertTaskVisible(source, user, ...refs.map(ref => ref.task))
-      sendJson(res, 200, { clues: await source.cluesByIds(refs.slice(0, 60)) })
-    } catch (error: unknown) {
-      const bcp = asBcpError(error)
-      sendJson(res, STATUS_BY_CODE[bcp.code], { error: bcp })
-    }
+    .split(',')
+    .map((pair) => {
+      const at = pair.lastIndexOf(':')
+      if (at <= 0) return undefined
+      const id = Number(pair.slice(at + 1))
+      if (!Number.isInteger(id) || id <= 0) return undefined
+      return { task: pair.slice(0, at).trim(), id }
+    })
+    .filter((ref): ref is { task: string; id: number } => ref !== undefined)
+  if (refs.length === 0) {
+    sendJson(res, 200, { clues: [] })
     return
+  }
+  try {
+    await assertTaskVisible(source, user, ...refs.map(ref => ref.task))
+    sendJson(res, 200, { clues: await source.cluesByIds(refs.slice(0, 60)) })
+  } catch (error: unknown) {
+    const bcp = asBcpError(error)
+    sendJson(res, STATUS_BY_CODE[bcp.code], { error: bcp })
+  }
+  return
   }
 
   // Writes after prepare: filing a clue, reviewing it, building a chain, exporting.
@@ -2413,9 +2424,9 @@ async function handleApi(
             ...(stringList(body['persons']).length === 0 ? {} : { persons: stringList(body['persons']) }),
             ...(stringList(body['locations']).length === 0 ? {} : { locations: stringList(body['locations']) }),
             ...(stringList(body['actions']).length === 0 ? {} : { actions: stringList(body['actions']) }),
-          ...(Array.isArray(body['stages']) && body['stages'].length > 0
-            ? { stages: body['stages'] as Array<Record<string, unknown>> }
-            : {}),
+            ...(Array.isArray(body['stages']) && body['stages'].length > 0
+              ? { stages: body['stages'] as Array<Record<string, unknown>> }
+              : {}),
             ...(start.length === 0 && end.length === 0
               ? {}
               : { time_range: { ...(start.length === 0 ? {} : { start }), ...(end.length === 0 ? {} : { end }) } }),
@@ -2439,7 +2450,7 @@ async function handleApi(
           // 快照消失，重复删同一个 id 也如实验 404，语义仍是「检材不存在」。
           // 桥侧中途失败（文件占用等）仍走 deleteTask 的 internal_error 路径，
           // 本闸不拦截真实删除。
-          if (!(await source.tasks()).some((row) => row.task_id === bodyTask)) {
+          if (!(await source.tasks()).some(row => row.task_id === bodyTask)) {
             audit('task.delete.missing', user, { task: bodyTask })
             sendJson(res, 404, { error: { code: 'task_not_found', message: `检材不存在: ${bodyTask}` } })
             return
@@ -2617,12 +2628,18 @@ async function handleApi(
         const offset = numberParam(params, 'offset')
         const jumpTs = numberParam(params, 'jumpTs')
         const jumpId = textParam(params, 'jumpId')
+        // P1 媒体 Tab：media 按类型过滤（total = 过滤后条数）；
+        // mediaCounts 附带 [文件]/[转账类] 按需计数（图片/语音/视频取物化值）。
+        const media = textParam(params, 'media')
+        const mediaCounts = params.get('mediaCounts') === '1'
         sendJson(res, 200, await source.chatTimeline({
           taskId,
           app_code: textParam(params, 'app'),
           module_code: textParam(params, 'module'),
           peer_account: textParam(params, 'peer'),
           owner_account: textParam(params, 'owner'),
+          ...(media.length === 0 ? {} : { media }),
+          ...(mediaCounts ? { media_counts: true } : {}),
           ...(limit === undefined ? {} : { limit }),
           ...(offset === undefined ? {} : { offset }),
           ...(jumpId.length === 0 ? {} : { jump_id: jumpId }),
@@ -2722,7 +2739,7 @@ async function handleApi(
           source.graph(ids),
           source.scopedRecordStats(ids, { group_by: 'hour', keyword: who }),
           // 资金流水逐包拉（bridge 过滤 counterparty），行带 task 溯源供前端归边。
-          Promise.all(ids.map(async (id): Promise<{ taskId: string, flow?: MoneyFlowResult, error?: string }> => {
+          Promise.all(ids.map(async (id): Promise<{ taskId: string; flow?: MoneyFlowResult; error?: string }> => {
             try {
               return { taskId: id, flow: await source.moneyFlow(id, { counterparty: who }) }
             } catch (error: unknown) {
@@ -2757,7 +2774,7 @@ async function handleApi(
             // 机主名逐包不同，收支归边按这组名字匹配（含空包名，前端跳过空串）。
             owners: money.map(item => item.flow?.owner ?? '').filter(name => name.length > 0),
             errors: money
-              .filter((item): item is { taskId: string, flow?: MoneyFlowResult, error: string } => item.error !== undefined)
+              .filter((item): item is { taskId: string; flow?: MoneyFlowResult; error: string } => item.error !== undefined)
               .map(item => ({ task: item.taskId, error: item.error })),
           },
           clues,
@@ -3025,10 +3042,14 @@ interface AccountSeats {
   users: UserStore
   profiles: ModelConfigStore
   experts: ExpertStore
+  /** Session ownership gate, mirrored from the service for the bind route. */
+  ownerForSession(sessionId: string): string | undefined
+  /** Bind/unbind a case-type expert to a session (prompt-only, no message). */
+  bindExpertToSession(sessionId: string, expertId: string | undefined, owner?: string): void
   /** Host context for the session-model mirror (settings + credentials seams). */
   ctx: Context
   /** Deployment default chat route; kept alive by every mirror sync. */
-  baseRoute?: { baseUrl: string, model: string, keyEnv: string, contextWindow?: number, maxTokens?: number }
+  baseRoute?: { baseUrl: string; model: string; keyEnv: string; contextWindow?: number; maxTokens?: number }
   /**
    * Live-push the vision endpoint into a running bridge after an admin save
    * (`undefined` argument = no vision profile any more, fall back to the
@@ -3039,7 +3060,7 @@ interface AccountSeats {
 
 /** Narrow the store seats off the service without depending on its class. */
 function accountSeats(source: EvidenceCenterSource, ctx: Context): AccountSeats | undefined {
-  const candidate = source as EvidenceCenterSource & { users?: UserStore, modelProfiles?: ModelConfigStore, experts?: ExpertStore }
+  const candidate = source as EvidenceCenterSource & { users?: UserStore; modelProfiles?: ModelConfigStore; experts?: ExpertStore }
   if (candidate.users === undefined || candidate.modelProfiles === undefined || candidate.experts === undefined) return undefined
   const env = (candidate as { config?: { engineEnv?: Record<string, string> } }).config?.engineEnv ?? {}
   // Numeric env helper: blank/garbage → absent (fall back to defaults).
@@ -3066,11 +3087,14 @@ function accountSeats(source: EvidenceCenterSource, ctx: Context): AccountSeats 
     users: candidate.users,
     profiles: candidate.modelProfiles,
     experts: candidate.experts,
+    ownerForSession: (sessionId: string): string | undefined => candidate.ownerForSession(sessionId),
+    bindExpertToSession: (sessionId: string, expertId: string | undefined, owner?: string): void =>{
+      candidate.bindExpertToSession(sessionId, expertId, owner) },
     ctx,
     ...baseRoute === undefined ? {} : { baseRoute },
     ...(pusher.pushVisionEnv === undefined ? {} : {
       pushVisionEnv: async (vision?: ModelProfile): Promise<void> => {
-        await pusher.pushVisionEnv?.call(pusher as object, vision)
+        await pusher.pushVisionEnv?.call(pusher, vision)
       },
     }),
   }
@@ -3114,7 +3138,7 @@ async function handleAccountApi(
       sendJson(res, 401, { error: { code: 'unauthorized', message: '登录已过期，请重新登录' } })
       return true
     }
-    await handleExpertsApi(seats, req, res, endpoint.slice('experts/'.length), user)
+    await handleExpertsApi(seats, req, res, endpoint.slice('experts/'.length), user, params)
     return true
   }
   if (endpoint === 'users' || endpoint.startsWith('users/')) {
@@ -3381,17 +3405,17 @@ async function handleAuditApi(
       continue // torn line (crash mid-append) → skip, never fail the whole page
     }
     const tsMs = Date.parse(String(obj['ts'] ?? ''))
-    if (Number.isNaN(since) === false && (Number.isNaN(tsMs) || tsMs < since)) continue
-    if (Number.isNaN(until) === false && (Number.isNaN(tsMs) || tsMs > until)) continue
-    if (Number.isNaN(beforeMs) === false && (Number.isNaN(tsMs) || tsMs >= beforeMs)) continue
+    if (!Number.isNaN(since) && (Number.isNaN(tsMs) || tsMs < since)) continue
+    if (!Number.isNaN(until) && (Number.isNaN(tsMs) || tsMs > until)) continue
+    if (!Number.isNaN(beforeMs) && (Number.isNaN(tsMs) || tsMs >= beforeMs)) continue
     if (userFilter.length > 0 && String(obj['user'] ?? '') !== userFilter) continue
     const action = String(obj['action'] ?? '')
     if (actionExact.length > 0 && action !== actionExact) continue
-    if (actionPrefix.length > 0 && action.startsWith(actionPrefix + '.') === false) continue
+    if (actionPrefix.length > 0 && ! action.startsWith(actionPrefix + '.')) continue
     if (taskFilter.length > 0) {
       const task = String(obj['task'] ?? '')
       const caseId = String(obj['caseId'] ?? '')
-      if (task.includes(taskFilter) === false && caseId.includes(taskFilter) === false) continue
+      if (!task.includes(taskFilter) && ! caseId.includes(taskFilter)) continue
     }
     entries.push(obj)
   }
@@ -3411,11 +3435,27 @@ async function handleAuditApi(
 /**
  * Expert packages: `GET experts` (all seats), `POST experts {op:create|update|delete}` (admin).
  *
- * Reads are open so an analyst can bind an expert to a conversation; the six
- * built-ins are immutable and every write is gated by the admin role and
- * recorded through the shared D6 audit pipe. The prompt markdown is returned
- * in full on list too — the client needs it to build the opening seed, and
- * there is no secret in it (the same text ships in the deployment assets).
+ * Reads are open so an analyst can bind an expert to a conversation; built-ins
+ * are iterative-but-irreplaceable and every structural write is gated by the
+ * admin role and recorded through the shared D6 audit pipe. The prompt markdown
+ * is returned in full on list too — the client needs it to build the opening
+ * seed, and there is no secret in it (the same text ships in the deployment
+ * assets).
+ *
+ * Lifecycle/iteration endpoints (plan 2026-12):
+ * - `GET  experts/detail?id=` → `{expert, versions}` — the detail sheet.
+ * - `GET  experts/versions?id=` → `{versions}` — history index only.
+ * - `POST experts/rollback` (admin) `{id, version}` — restore a snapshot as a
+ *   new version (append-only).
+ * - `POST experts/derive` (any seat) `{expertId, transcript, instruction?}` —
+ *   one-shot AI summarisation of the pasted transcript into candidate
+ *   knowledge entries. The model endpoint is ALWAYS the deployment's own
+ *   `seats.baseRoute`; the client can never redirect it (SSRF).
+ * - `POST experts/ingest` (any seat, session-ownership gated) `{id, entries[],
+ *   source?}` — append user-confirmed entries; type+title duplicates are
+ *   reported back for the wizard's conflict step.
+ * - `POST experts/knowledge` (admin) `{op:add|update|remove, id, entryId?, …}`
+ *   — manual add plus secondary edits on already-ingested entries.
  */
 async function handleExpertsApi(
   seats: AccountSeats,
@@ -3423,9 +3463,44 @@ async function handleExpertsApi(
   res: ServerResponse,
   tail: string,
   user: PublicUser,
+  params: URLSearchParams,
 ): Promise<void> {
   if ((tail === '' || tail === 'list') && req.method === 'GET') {
-    sendJson(res, 200, { experts: seats.experts.list() })
+    // pendingCount rides along so the admin list can badge the L3 pool
+    // without a per-expert detail roundtrip.
+    const experts = seats.experts.list().map(expert => ({
+      ...expert,
+      pendingCount: seats.experts.pendingList(expert.id).length,
+    }))
+    sendJson(res, 200, { experts })
+    return
+  }
+  // Bind/unbind a case-type expert to the current session. Prompt-only: the
+  // host system-prompt section reads this on the next assembly, so the switch
+  // sends no message and keeps all history. Open to any signed-in user; the
+  // session ownership gate mirrors bind/scope.
+  if (tail === 'bind' && req.method === 'POST') {
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const sessionId = textField(body, 'sessionId')
+    const expertId = textField(body, 'expertId')
+    if (sessionId.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 sessionId' } })
+      return
+    }
+    if (!isLegalSessionId(sessionId)) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '会话 id 格式不合法' } })
+      return
+    }
+    const owner = seats.ownerForSession(sessionId)
+    if (owner !== undefined && owner !== user.id && user.role !== 'admin') {
+      audit('session.denied', user, { session: sessionId.slice(0, 8) })
+      sendJson(res, 403, { error: { code: 'forbidden', message: '该分析会话属于其他用户' } })
+      return
+    }
+    seats.bindExpertToSession(sessionId, expertId.length > 0 ? expertId : undefined, user.id)
+    audit('expert.bind', user, { session: sessionId.slice(0, 8), expert: expertId.length > 0 ? expertId : 'general' })
+    sendJson(res, 200, { ok: true })
     return
   }
   if (tail === '' && req.method === 'POST') {
@@ -3498,6 +3573,293 @@ async function handleExpertsApi(
     sendJson(res, 404, { error: { code: 'invalid_request', message: `unknown expert op ${op}` } })
     return
   }
+  // ── lifecycle / iteration endpoints ─────────────────────────────────────
+  if (tail === 'detail' && req.method === 'GET') {
+    const id = (params.get('id') ?? '').trim()
+    if (id.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id' } })
+      return
+    }
+    const expert = seats.experts.get(id)
+    if (expert === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    sendJson(res, 200, { expert, versions: seats.experts.versions(id) })
+    return
+  }
+  if (tail === 'versions' && req.method === 'GET') {
+    const id = (params.get('id') ?? '').trim()
+    if (id.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id' } })
+      return
+    }
+    sendJson(res, 200, { versions: seats.experts.versions(id) })
+    return
+  }
+  if (tail === 'rollback' && req.method === 'POST') {
+    if (user.role !== 'admin') {
+      sendJson(res, 403, { error: { code: 'forbidden', message: '需要管理员权限' } })
+      return
+    }
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const id = textField(body, 'id')
+    const version = typeof body['version'] === 'number' ? body['version'] : Number(body['version'])
+    if (id.length === 0 || !Number.isInteger(version) || version < 1) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id 与整数 version' } })
+      return
+    }
+    const result = seats.experts.rollback(id, version)
+    if ('error' in result) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: result.error } })
+      return
+    }
+    audit('expert.rollback', user, { expert: id, version, now: result.expert.version })
+    sendJson(res, 200, { expert: result.expert })
+    return
+  }
+  // AI derivation: open to every signed-in seat (the chat pill entry point is
+  // an analyst workflow), but the endpoint stays server-side config.
+  if (tail === 'derive' && req.method === 'POST') {
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const expertId = textField(body, 'expertId')
+    if (expertId.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 expertId' } })
+      return
+    }
+    const expert = seats.experts.get(expertId)
+    if (expert === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    // Route alignment: the derivation call follows the admin's default
+    // analysis model (ModelConfigStore) when one exists — switching the
+    // model in the admin UI now also switches knowledge derivation, no
+    // restart involved. Deployment env (seats.baseRoute) stays the
+    // fallback when no profile is configured.
+    const profile = seats.profiles.resolve()
+    const route = profile !== undefined
+      ? { baseUrl: profile.base_url, model: profile.model, keyEnv: 'DEEPSEEK_API_KEY', apiKey: profile.api_key }
+      : seats.baseRoute
+    if (route === undefined) {
+      sendJson(res, 503, { error: { code: 'invalid_request', message: '未配置模型端点，请先在模型管理中完成部署配置' } })
+      return
+    }
+    const result = await deriveKnowledgeCandidates(route, {
+      transcript: typeof body['transcript'] === 'string' ? body['transcript'] : '',
+      existing: expert.knowledge.map(entry => ({ type: entry.type, title: entry.title })),
+      ...(typeof body['instruction'] === 'string' ? { instruction: body['instruction'] } : {}),
+    })
+    if ('error' in result) {
+      audit('expert.derive.denied', user, { expert: expertId, reason: result.error.slice(0, 100) })
+      sendJson(res, 502, { error: { code: 'llm_failed', message: result.error } })
+      return
+    }
+    sendJson(res, 200, { candidates: result.candidates })
+    return
+  }
+  // Ingest: append user-confirmed entries with provenance. Open to any seat
+  // because the wizard runs from an analyst's own session; the session
+  // ownership gate mirrors bind so nobody attributes work to someone else's
+  // session id.
+  if (tail === 'ingest' && req.method === 'POST') {
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const id = textField(body, 'id')
+    if (id.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id' } })
+      return
+    }
+    if (seats.experts.get(id) === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    const rawSource = body['source']
+    const source: Record<string, unknown> = rawSource !== null && typeof rawSource === 'object' && !Array.isArray(rawSource)
+      ? rawSource as Record<string, unknown>
+      : {}
+    const sessionId = typeof source['sessionId'] === 'string' ? source['sessionId'] : ''
+    if (sessionId.length > 0) {
+      if (!isLegalSessionId(sessionId)) {
+        sendJson(res, 400, { error: { code: 'invalid_request', message: '会话 id 格式不合法' } })
+        return
+      }
+      const owner = seats.ownerForSession(sessionId)
+      if (owner !== undefined && owner !== user.id && user.role !== 'admin') {
+        audit('session.denied', user, { session: sessionId.slice(0, 8) })
+        sendJson(res, 403, { error: { code: 'forbidden', message: '该分析会话属于其他用户' } })
+        return
+      }
+    }
+    const rawEntries = Array.isArray(body['entries']) ? body['entries'] : []
+    if (rawEntries.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供至少一条知识条目' } })
+      return
+    }
+    // Batch-level provenance: every entry in one wizard run shares the same
+    // case/session source; entry-level source fields are overwritten.
+    const entries = rawEntries.map(entry =>
+      entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+        ? { ...(entry as Record<string, unknown>), source }
+        : entry)
+    const result = seats.experts.addEntries(id, entries)
+    if ('error' in result) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: result.error } })
+      return
+    }
+    audit('expert.ingest', user, {
+      expert: id,
+      added: result.added.length,
+      duplicates: result.duplicates.length,
+      case: typeof source['caseId'] === 'string' ? source['caseId'].slice(0, 40) : '',
+      session: sessionId.slice(0, 8),
+    })
+    sendJson(res, 200, result)
+    return
+  }
+  // L3 auto-ingest pool: the client derives after an analysis round and
+  // parks the candidates here; nothing reaches the knowledge base until a
+  // human confirms. Same open posture as derive/ingest (analyst workflow),
+  // with the same session-ownership gate on add.
+  if (tail === 'pending' && req.method === 'GET') {
+    const id = (params.get('id') ?? '').trim()
+    if (id.length === 0 || seats.experts.get(id) === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    sendJson(res, 200, { entries: seats.experts.pendingList(id) })
+    return
+  }
+  if (tail === 'pending' && req.method === 'POST') {
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const op = textField(body, 'op')
+    const id = textField(body, 'id')
+    if (id.length === 0 || seats.experts.get(id) === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    if (op === 'add') {
+      const rawEntries = Array.isArray(body['entries']) ? body['entries'] : []
+      if (rawEntries.length === 0) {
+        sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供至少一条候选条目' } })
+        return
+      }
+      const rawSource = body['source']
+      const source: Record<string, unknown> = rawSource !== null && typeof rawSource === 'object' && !Array.isArray(rawSource)
+        ? rawSource as Record<string, unknown>
+        : {}
+      const sessionId = typeof source['sessionId'] === 'string' ? source['sessionId'] : ''
+      if (sessionId.length > 0) {
+        if (!isLegalSessionId(sessionId)) {
+          sendJson(res, 400, { error: { code: 'invalid_request', message: '会话 id 格式不合法' } })
+          return
+        }
+        const owner = seats.ownerForSession(sessionId)
+        if (owner !== undefined && owner !== user.id && user.role !== 'admin') {
+          audit('session.denied', user, { session: sessionId.slice(0, 8) })
+          sendJson(res, 403, { error: { code: 'forbidden', message: '该分析会话属于其他用户' } })
+          return
+        }
+      }
+      const entries = rawEntries.map(entry =>
+        entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+          ? { ...(entry as Record<string, unknown>), source }
+          : entry)
+      const result = seats.experts.pendingAdd(id, entries)
+      if ('error' in result) {
+        sendJson(res, 400, { error: { code: 'invalid_request', message: result.error } })
+        return
+      }
+      audit('expert.pending', user, { expert: id, op: 'add', added: result.added, skipped: result.skipped })
+      sendJson(res, 200, result)
+      return
+    }
+    const entryIds = Array.isArray(body['entryIds'])
+      ? body['entryIds'].filter((item): item is string => typeof item === 'string')
+      : []
+    if (op === 'confirm') {
+      if (entryIds.length === 0) {
+        sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 entryIds' } })
+        return
+      }
+      const result = seats.experts.pendingConfirm(id, entryIds)
+      if ('error' in result) {
+        sendJson(res, 400, { error: { code: 'invalid_request', message: result.error } })
+        return
+      }
+      audit('expert.pending', user, { expert: id, op: 'confirm', added: result.added.length, duplicates: result.duplicates.length })
+      sendJson(res, 200, result)
+      return
+    }
+    if (op === 'discard') {
+      const dropped = seats.experts.pendingDiscard(id, entryIds)
+      audit('expert.pending', user, { expert: id, op: 'discard', dropped })
+      sendJson(res, 200, { dropped })
+      return
+    }
+    sendJson(res, 404, { error: { code: 'invalid_request', message: `unknown pending op ${op}` } })
+    return
+  }
+  // Composed-guidance preview: what the model actually sees for this expert
+  // (identity + prompt.md + knowledge + discipline). Powers the detail
+  // sheet's "最终提示词" tab.
+  if (tail === 'guidance' && req.method === 'GET') {
+    const id = (params.get('id') ?? '').trim()
+    const expert = id.length > 0 ? seats.experts.get(id) : undefined
+    if (expert === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    sendJson(res, 200, { guidance: renderExpertGuidance(expert) })
+    return
+  }
+  // Secondary edits on already-ingested entries (detail sheet), admin-gated.
+  if (tail === 'knowledge' && req.method === 'POST') {
+    if (user.role !== 'admin') {
+      sendJson(res, 403, { error: { code: 'forbidden', message: '需要管理员权限' } })
+      return
+    }
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const op = textField(body, 'op')
+    const id = textField(body, 'id')
+    const entryId = textField(body, 'entryId')
+    if (id.length === 0 || (op !== 'add' && entryId.length === 0)) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id 与 entryId' } })
+      return
+    }
+    let result: ExpertResult
+    if (op === 'remove') {
+      result = seats.experts.removeEntry(id, entryId)
+    } else if (op === 'update') {
+      result = seats.experts.updateEntry(id, entryId, {
+        ...('type' in body ? { type: body['type'] } : {}),
+        ...('title' in body ? { title: body['title'] } : {}),
+        ...('content' in body ? { content: body['content'] } : {}),
+        ...('tags' in body ? { tags: Array.isArray(body['tags']) ? body['tags'] : [] } : {}),
+      })
+    } else if (op === 'add') {
+      result = seats.experts.addEntry(id, {
+        ...('type' in body ? { type: body['type'] } : {}),
+        ...('title' in body ? { title: body['title'] } : {}),
+        ...('content' in body ? { content: body['content'] } : {}),
+        ...('tags' in body ? { tags: Array.isArray(body['tags']) ? body['tags'] : [] } : {}),
+      })
+    } else {
+      sendJson(res, 404, { error: { code: 'invalid_request', message: `unknown knowledge op ${op}` } })
+      return
+    }
+    if ('error' in result) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: result.error } })
+      return
+    }
+    audit('expert.knowledge', user, { expert: id, entry: entryId, op })
+    sendJson(res, 200, { expert: result.expert })
+    return
+  }
   sendJson(res, 404, { error: { code: 'invalid_request', message: `unknown experts endpoint ${tail}` } })
 }
 
@@ -3561,7 +3923,7 @@ async function handleModelsApi(
   if (tail === '' && req.method === 'POST') {
     const body = await readJsonObject(req, res)
     if (body === null) return
-    const tuning = parseTuning(body as Record<string, unknown>)
+    const tuning = parseTuning(body)
     if ('error' in tuning) {
       sendJson(res, 400, { error: { code: 'invalid_request', message: tuning.error } })
       return
@@ -3643,7 +4005,7 @@ async function handleModelsApi(
 
 /** Minimal OpenAI-compatible chat probe with a hard 15 s budget. */
 async function probeModelEndpoint(baseUrl: string, apiKey: string, model: string):
-  Promise<{ ok: boolean, message: string }> {
+Promise<{ ok: boolean; message: string }> {
   // SSRF gate: the probe fires a server-side POST with the stored API key, so
   // the base URL must point at an HTTP(S) host — never at the service's own
   // loopback/内网 metadata addresses or a non-http scheme (file:/gopher:…).
@@ -3665,7 +4027,7 @@ async function probeModelEndpoint(baseUrl: string, apiKey: string, model: string
   }
   const url = parsed.toString()
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 15_000)
+  const timer = setTimeout(() =>{  controller.abort() }, 15_000)
   try {
     const response = await fetch(url, {
       method: 'POST',
@@ -3753,6 +4115,23 @@ const RESERVED_SEGMENTS = new Set([
 ])
 
 /**
+ * tail 的 leaf 是否为数据页：旧路由形态 `…/data`（含裸 `/bcp/data`）或个人化
+ * 形态 `<seg>/<caseId>/data`。
+ */
+function isDataLeaf(tail: string): boolean {
+  if (/(?:^|\/)data\/?$/u.test(tail)) return true
+  const match = PERSONAL_TAIL_RE.exec(tail)
+  return match !== null && !RESERVED_SEGMENTS.has(match[1] ?? '') && match[3] === 'data'
+}
+
+/** 数据页深链子状态键（browse.js 启动时直接读取的 query 参数，含目录树 app 入口）。 */
+const DATA_DEEPLINK_KEYS = ['task', 'module', 'record', 'peer', 'kind', 'app'] as const
+
+function hasDataDeeplink(params: URLSearchParams): boolean {
+  return DATA_DEEPLINK_KEYS.some(key => (params.get(key) ?? '').length > 0)
+}
+
+/**
  * 阶段三判定：这条 `/bcp/<tail>` 要不要 302、302 到哪。
  *
  * 顺序（调用方已过登录栅栏 refusedByFence）：
@@ -3789,6 +4168,22 @@ function personalRouteRedirect(
     return suffix.length > 0 ? `${path}?${suffix}` : path
   }
   const toApp = (path: string): string => `/app?bcpPath=${encodeURIComponent(withQuery(path))}`
+
+  // (2.5) 数据页旧深链直出（验收 A6：旧深链 100% 落位）。宿主外壳的 bcpPath
+  //      解析只认路径段，query 子状态（task/module/record/peer/kind/app）会在
+  //      外壳里丢掉、落成案件信息页。这类链接绕开外壳：旧路由形态直接返回
+  //      undefined（调用方 isRouteTail 命中 → serve index.html，阶段二行为，
+  //      页面端 router.js 自己读 query 落位）；个人化形态不能 undefined——
+  //      `<seg>/<caseId>/data` 不在 isRouteTail 里，会落进资产查找变 404，
+  //      所以改写 302 到旧路由形态再走同一条直出路径。无子状态的 data 入口
+  //      仍 302 进外壳。
+  if (viewer !== undefined && isDataLeaf(tail) && hasDataDeeplink(params)) {
+    const personal = /^([^/]{1,128})\/([^/]{1,128})\/data\/?$/u.exec(tail)
+    if (personal !== null && !RESERVED_SEGMENTS.has(personal[1] ?? '')) {
+      return withQuery(`/bcp/cases/${encodeURIComponent(personal[2] ?? '')}/data`)
+    }
+    return undefined
+  }
 
   // (2) 旧路由形态 → 个人化归一。未登录的旧链接也照跳登录页（带原地址）。
   if (ROUTE_TAIL_RE.test(tail)) {

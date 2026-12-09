@@ -1,0 +1,14 @@
+{
+ "_schema": 1,
+ "_note": "厂家作用域 App 码映射。key=G020013 厂家机构码，value={app_code: entry}。entry.label 判定名 / entry.evidence 证据摘要 / entry.learned_at ISO 时间。可手工修订；删除某个 entry 即回退为按包自动判定。",
+ "vendors": {
+  "MA1QEXTX3": {
+   "1039999": {
+    "label": "小红书",
+    "evidence": "小红书",
+    "strong_score": 3,
+    "learned_at": "2026-12-05T20:32:30"
+   }
+  }
+ }
+}

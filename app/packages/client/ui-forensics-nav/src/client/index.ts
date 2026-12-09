@@ -62,6 +62,7 @@ import { GraphPanel } from './GraphPanel.tsx'
 import { ReportPanel } from './ReportPanel.tsx'
 import { en, NS, zh, type ForensicsLocaleKey } from './locales.ts'
 import { registerExpertCommand } from './expertCommand.ts'
+import { registerExpertChip } from './ExpertChip.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -270,6 +271,9 @@ export function apply(ctx: ClientContext): void {
   // 研判会话输入框「＋ → 专家」：宿主 popupSelect 命令，只在 AI 分析面板
   // 激活时出现；普通会话的「＋」菜单原样不动。
   registerExpertCommand(ctx, t)
+  // 输入框工具排右座的专家头像胶囊（conversation.input.right）：跟随当前
+  // 会话的专家绑定显示；点击弹出就地切换/解绑菜单，不发消息、不建会话。
+  registerExpertChip(ctx)
 
   // 宿主的部分会话级快捷键在本组合里是数据事故源，启动时通过宿主偏好 API
   // 显式解绑（binding: null，持久化；用户在宿主快捷键设置里仍可自定义改绑）：
@@ -1213,6 +1217,129 @@ export function apply(ctx: ClientContext): void {
         console.warn('[forensics-nav] delete conversation failed:', String(error).slice(0, 160))
       })
     }
+    // 三栏面板的视口自适应（企业级后台标准做法：连续 clamp 列宽 + 少量断点）。
+    // 修复根因：原先左右栏固定 px 且不可收缩、中列 minWidth 520，视口
+    // <1150px 时右栏被 ROOT 的 overflow:hidden 直接裁掉（小窗口下右栏只剩
+    // 一条窄边）。现在列宽随视口连续缩放，中列设可让步的下限，<800px
+    // （竖屏手机/窄分栏）退化为纵向堆叠；横竖屏旋转只改变视口宽高，命中
+    // 同一套宽度档位，无需独立分支。样式挂在 [data-fa-panel] 作用域上，
+    // 面板未挂载时为死规则，无副作用。
+    ctx.effect(() => {
+      const style = document.createElement('style')
+      style.textContent = `
+        [data-fa-panel] {
+          --fa-left-w: clamp(184px, 15vw, 300px);
+          --fa-right-w: clamp(224px, 20vw, 380px);
+          --fa-gap: 16px;
+          --fa-pad-x: 16px;
+          --fa-center-min: 520px;
+          --fa-center-max: none;
+          --fa-hairline: rgba(128, 128, 128, 0.18);
+          display: flex;
+          align-items: stretch;
+          gap: var(--fa-gap);
+          width: 100%;
+          height: 100%;
+          padding: 12px var(--fa-pad-x);
+          box-sizing: border-box;
+          min-width: 0;
+          overflow: hidden;
+        }
+        [data-fa-panel] [data-fa-col] {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          min-width: 0;
+          box-sizing: border-box;
+          overflow-x: hidden;
+          overflow-y: auto;
+        }
+        [data-fa-panel] [data-fa-col="left"] {
+          flex: 0 1 var(--fa-left-w);
+          width: var(--fa-left-w);
+          min-width: 160px;
+          border-right: 1px solid var(--fa-hairline);
+          padding-right: 12px;
+        }
+        [data-fa-panel] [data-fa-col="right"] {
+          flex: 0 1 var(--fa-right-w);
+          width: var(--fa-right-w);
+          min-width: 200px;
+          border-left: 1px solid var(--fa-hairline);
+          padding-left: 12px;
+        }
+        [data-fa-panel] [data-fa-col="center"] {
+          flex: 1 1 auto;
+          min-width: var(--fa-center-min);
+          min-height: 0;
+          position: relative;
+          overflow: visible;
+        }
+        /* 中列内容限宽居中：只在 ≥1920 生效（--fa-center-max 默认 none），
+           4K 下会话不至于拉成一米长的行，两侧栏仍是贴边工作台形态。
+           slot 渲染器可能包一层 display:contents（无盒），所以两级都挂：
+           有盒的那层生效，透明包装层规则无效但无害。 */
+        [data-fa-panel] [data-fa-col="center"] > *,
+        [data-fa-panel] [data-fa-col="center"] > * > * {
+          width: 100%;
+          max-width: var(--fa-center-max);
+          margin-inline: auto;
+        }
+        /* 窄桌面：先让中列下限让步，列宽 clamp 仍在连续缩放，无跳变 */
+        @media (max-width: 1279px) {
+          [data-fa-panel] { --fa-center-min: 440px; }
+        }
+        /* 平板/贴半屏：间距收紧，中列下限进一步让位 */
+        @media (max-width: 1023px) {
+          [data-fa-panel] { --fa-gap: 12px; --fa-pad-x: 12px; --fa-center-min: 300px; }
+        }
+        /* 大屏/4K：中列会话限宽居中（两侧栏仍是贴边工作台形态） */
+        @media (min-width: 1920px) {
+          [data-fa-panel] { --fa-center-max: 1400px; }
+        }
+        /* 竖屏（横竖屏切换）：宽度档位已自动适配，这里只放大纵向呼吸 */
+        @media (orientation: portrait) and (min-width: 1024px) {
+          [data-fa-panel] { padding-top: 16px; padding-bottom: 16px; }
+        }
+        /* 极窄（<800：竖屏手机/窄分屏）：纵向堆叠，侧栏限高成块 */
+        @media (max-width: 799px) {
+          [data-fa-panel] {
+            flex-direction: column;
+            overflow-y: auto;
+            overflow-x: hidden;
+            gap: 12px;
+            padding: 10px;
+          }
+          [data-fa-panel] [data-fa-col] {
+            flex: none;
+            width: 100%;
+            min-width: 0;
+            max-height: 300px;
+          }
+          [data-fa-panel] [data-fa-col="left"] {
+            border-right: none;
+            padding-right: 0;
+            padding-bottom: 10px;
+            border-bottom: 1px solid var(--fa-hairline);
+          }
+          [data-fa-panel] [data-fa-col="center"] {
+            flex: 1 0 auto;
+            min-height: 340px;
+            overflow: hidden;
+          }
+          [data-fa-panel] [data-fa-col="center"] > *,
+          [data-fa-panel] [data-fa-col="center"] > * > * { max-width: none; }
+          [data-fa-panel] [data-fa-col="right"] {
+            border-left: none;
+            padding-left: 0;
+            padding-top: 10px;
+            border-top: 1px solid var(--fa-hairline);
+          }
+        }
+      `
+      document.head.appendChild(style)
+      return () => { style.remove() }
+    }, 'ui-forensics-nav: analysis responsive layout')
     let panel: () => void
     let conversation: () => void
     try {

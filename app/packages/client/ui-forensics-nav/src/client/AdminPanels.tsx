@@ -7,9 +7,10 @@
  * endpoints the modal used. A non-admin sees neither entry: the visibility
  * effect removes both rail seats until /bcp/api/auth/me reports admin.
  */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import { IngestWizard } from './IngestWizard.tsx'
 import { NS, type ForensicsLocaleKey } from './locales.ts'
 
 /** The server-side view of a managed account. */
@@ -108,7 +109,7 @@ function PanelFrame(props: { title: string, subtitle: string, children: ReactNod
 }
 
 const inputStyle: React.CSSProperties = {
-  height: 34, border: '1px solid var(--border-default,rgba(0,0,0,.16))', borderRadius: 8,
+  height: 34, boxSizing: 'border-box', border: '1px solid var(--border-default,rgba(0,0,0,.16))', borderRadius: 8,
   padding: '0 10px', fontSize: 13, outline: 'none', background: 'transparent', color: 'inherit', width: '100%',
 }
 const primaryButton: React.CSSProperties = {
@@ -146,7 +147,7 @@ function Sheet(props: { title: string, onClose: () => void, children: ReactNode 
       display: 'flex', alignItems: 'center', justifyContent: 'center',
     }} onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose() }}>
       <form style={{
-        width: 400, background: 'var(--bg-primary,#fff)', borderRadius: 12, padding: 22,
+        width: 400, boxSizing: 'border-box', background: 'var(--bg-primary,#fff)', borderRadius: 12, padding: 22,
         display: 'flex', flexDirection: 'column', gap: 12, color: 'var(--fg-primary,#111)',
         boxShadow: '0 16px 48px rgba(0,0,0,.18)',
       }} onSubmit={(event) => { event.preventDefault() }}>
@@ -534,7 +535,7 @@ function ModelSheetForm(props: { t: (key: ForensicsLocaleKey) => string, existin
       <label style={fieldLabel}>{existing === undefined ? t('colApiKey') : t('apiKeyKeepHint')}
         <input value={apiKey} type="password" style={inputStyle} onChange={(event) => { setApiKey(event.target.value) }} />
       </label>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 14px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: '10px 14px' }}>
         <label style={fieldLabel}>温度（留空 = 默认 0.3）
           <input value={temperature} type="number" min={0} max={2} step={0.1} placeholder="0.3" style={inputStyle}
             onChange={(event) => { setTemperature(event.target.value) }} />
@@ -755,23 +756,58 @@ export function AuditQueryPanel(props: AdminPanelProps): ReactNode {
   return <AuditPanel t={t} />
 }
 
-/* ══════════════ 专家管理面板（一期自建入口，形态复刻模型配置） ══════════════ */
+/* ══════════════ 专家管理面板（全生命周期 + AI 归纳入口） ══════════════ */
+
+/** One distilled knowledge entry (mirrors the server's KnowledgeEntry). */
+interface KnowledgeEntryView {
+  id: string
+  type: 'slang' | 'clueType' | 'methodology' | 'discipline' | 'other'
+  title: string
+  content: string
+  tags: string[]
+  source?: { caseId?: string, sessionId?: string, taskId?: string, note?: string }
+  createdAt: string
+  updatedAt: string
+}
 
 interface ExpertRowView {
   id: string
   name: string
   profession: string
   description: string
+  category: string
+  version: number
+  knowledge: KnowledgeEntryView[]
   match: { moduleFamilies: string[], keywords: string[] }
   quickPrompts: string[]
   promptMd: string
   builtin: boolean
+  /** 研判结束自动归纳（L3）；undefined 视为 true。 */
+  autoIngest?: boolean
+  /** 待确认池条数（list 接口附带，用于列表红点）。 */
+  pendingCount?: number
+}
+/** 待确认池条目（GET experts/pending，服务端 PendingEntry 视图）。 */
+interface PendingEntryView {
+  id: string
+  type: string
+  title: string
+  content: string
+  tags: string[]
+  evidence?: string
+  source?: { caseId?: string, sessionId?: string, note?: string }
+  createdAt: string
 }
 type ExpertSheet = { kind: 'none' } | { kind: 'edit', expert: ExpertRowView } | { kind: 'create' }
+type DetailSheet = { kind: 'none' } | { kind: 'open', id: string }
 const EMPTY_EXPERT: ExpertRowView = {
-  id: '', name: '', profession: '', description: '',
-  match: { moduleFamilies: [], keywords: [] }, quickPrompts: ['', '', ''],
-  promptMd: '', builtin: false,
+  id: '', name: '', profession: '', description: '', category: '', version: 1, knowledge: [],
+  match: { moduleFamilies: [], keywords: [] }, quickPrompts: [''],
+  promptMd: '', builtin: false, autoIngest: true,
+}
+/** Draft for a brand-new knowledge entry (empty id marks op:'add'). */
+const EMPTY_ENTRY: KnowledgeEntryView = {
+  id: '', type: 'other', title: '', content: '', tags: [], createdAt: '', updatedAt: '',
 }
 const PROMPT_TEMPLATE = [
   '# 专家名称', '', '## 角色', '你是一位专攻 X 的研判专家，当前以「X」视角主导这条对话。', '',
@@ -781,73 +817,774 @@ const PROMPT_TEMPLATE = [
   '## 注意事项', '- 通用质量纪律照常生效；本提示词只叠加专项方向。',
 ].join('\n')
 
-function ExpertEditor(props: {
-  sheet: ExpertSheet, t: (key: ForensicsLocaleKey) => string,
-  onClose: () => void, onSave: (row: ExpertRowView) => void, busy: boolean,
+/** 服务端行 → 视图行：对旧数据包（无 category/version/knowledge）做兜底。 */
+function toRowView(raw: Partial<ExpertRowView> & Record<string, unknown>): ExpertRowView {
+  const match = (raw.match ?? {}) as Partial<ExpertRowView['match']>
+  return {
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? ''),
+    profession: String(raw.profession ?? ''),
+    description: String(raw.description ?? ''),
+    category: String(raw.category ?? ''),
+    version: typeof raw.version === 'number' ? raw.version : 1,
+    knowledge: Array.isArray(raw.knowledge) ? raw.knowledge as KnowledgeEntryView[] : [],
+    match: {
+      moduleFamilies: Array.isArray(match.moduleFamilies) ? match.moduleFamilies : [],
+      keywords: Array.isArray(match.keywords) ? match.keywords : [],
+    },
+    quickPrompts: Array.isArray(raw.quickPrompts) ? raw.quickPrompts : [],
+    promptMd: String(raw.promptMd ?? ''),
+    builtin: raw.builtin === true,
+    autoIngest: raw.autoIngest === false ? false : true,
+    pendingCount: typeof raw.pendingCount === 'number' ? raw.pendingCount : 0,
+  }
+}
+
+/** AI 提炼候选的只读视图（新建向导第 2/3 步复用）。 */
+interface DerivedCandView {
+  type: string
+  title: string
+  content: string
+  tags: string[]
+  evidence: string
+}
+function normalizeCand(raw: unknown): DerivedCandView {
+  const record = (raw ?? {}) as Record<string, unknown>
+  return {
+    type: typeof record['type'] === 'string' ? record['type'] : 'other',
+    title: typeof record['title'] === 'string' ? record['title'] : '',
+    content: typeof record['content'] === 'string' ? record['content'] : '',
+    tags: Array.isArray(record['tags'])
+      ? (record['tags'] as unknown[]).filter((tag): tag is string => typeof tag === 'string').slice(0, 8)
+      : [],
+    evidence: typeof record['evidence'] === 'string' ? record['evidence'] : '',
+  }
+}
+
+/** Chip 输入框：回车/失焦提交，点击 chip 的 × 移除。 */
+function ChipInput(props: {
+  value: readonly string[], onChange: (next: string[]) => void,
+  placeholder?: string, max?: number, ariaLabel?: string,
 }): ReactNode {
-  const { sheet, t, onClose, onSave, busy } = props
-  if (sheet.kind === 'none') return null
-  const [draft, setDraft] = useState<ExpertRowView>(sheet.kind === 'edit' ? sheet.expert : EMPTY_EXPERT)
-  const patch = (p: Partial<ExpertRowView>): void => setDraft(prev => ({ ...prev, ...p }))
-  const idReadOnly = sheet.kind === 'edit'
+  const [draft, setDraft] = useState('')
+  const commit = (): void => {
+    const parts = draft.split(/[,，、\s]+/u).map(x => x.trim()).filter(Boolean)
+    if (parts.length === 0) return
+    props.onChange([...new Set([...props.value, ...parts])].slice(0, props.max ?? 16))
+    setDraft('')
+  }
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+      {props.value.map(tag => (
+        <span key={tag} style={{
+          fontSize: 11, padding: '2px 8px', borderRadius: 999,
+          background: 'var(--bg-secondary,rgba(0,0,0,.06))', cursor: 'pointer',
+        }}
+          title='移除'
+          onClick={() => props.onChange(props.value.filter(other => other !== tag))}
+        >{tag} ×</span>
+      ))}
+      <input
+        style={{ ...inputStyle, flex: 1, minWidth: 120, height: 28, fontSize: 12 }}
+        value={draft}
+        placeholder={props.placeholder}
+        aria-label={props.ariaLabel}
+        onChange={event => setDraft(event.target.value)}
+        onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commit() } }}
+        onBlur={commit}
+      />
+    </div>
+  )
+}
+
+/** 通用确认对话框（替代 window.confirm，符合面板级交互规范）。 */
+function ConfirmDialog(props: {
+  open: boolean, text: string, t: (key: ForensicsLocaleKey) => string,
+  onCancel: () => void, onConfirm: () => void, busy?: boolean,
+}): ReactNode {
+  if (!props.open) return null
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.42)', display: 'flex',
-      alignItems: 'center', justifyContent: 'center', zIndex: 60 }}>
-      <div style={{ width: 'min(720px,92vw)', maxHeight: '88vh', overflow: 'auto', padding: 22,
-        borderRadius: 12, background: 'var(--bg-primary,#fff)', color: 'var(--fg-primary,#111)',
-        display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <h2 style={{ margin: 0, fontSize: 17 }}>{sheet.kind === 'edit' ? t('expertEdit') : t('expertCreate')}</h2>
-        <label style={{ fontSize: 12 }}>{t('expertId')}（小写字母/数字/连字符，创建后不可改）
+      alignItems: 'center', justifyContent: 'center', zIndex: 80 }}>
+      <div style={{ width: 'min(420px,90vw)', boxSizing: 'border-box', padding: 20, borderRadius: 12,
+        background: 'var(--bg-primary,#fff)', color: 'var(--fg-primary,#111)', display: 'flex',
+        flexDirection: 'column', gap: 14 }}>
+        <div style={{ fontSize: 13, lineHeight: 1.6 }}>{props.text}</div>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          <button type="button" style={ghostButton} onClick={props.onCancel}>{props.t('cancel')}</button>
+          <button type="button" style={primaryButton} disabled={props.busy === true} onClick={props.onConfirm}>
+            {props.t('confirm')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+const KNOWLEDGE_TYPE_OPTIONS: ReadonlyArray<{ value: KnowledgeEntryView['type'], zh: string }> = [
+  { value: 'slang', zh: '黑话/术语' },
+  { value: 'clueType', zh: '线索类型' },
+  { value: 'methodology', zh: '分析方法' },
+  { value: 'discipline', zh: '纪律提醒' },
+  { value: 'other', zh: '其他' },
+]
+const knowledgeTypeLabel = (type: string): string =>
+  KNOWLEDGE_TYPE_OPTIONS.find(option => option.value === type)?.zh ?? type
+
+/**
+ * 专家编辑抽屉。
+ * - 编辑：单页表单，保存即生效（下一轮研判实时重读）。
+ * - 新建：三步向导 ① 基本信息（落库）→ ② 知识初始化（可选，AI 提炼粘贴文档）
+ *   → ③ 试研判（可选，用假设场景预览研判方向）。
+ * - 草稿 localStorage 暂存：中途关闭不丢内容，重开自动恢复。
+ */
+function ExpertEditor(props: {
+  sheet: Exclude<ExpertSheet, { kind: 'none' }>, t: (key: ForensicsLocaleKey) => string,
+  categories: readonly string[],
+  onClose: () => void, onSave: (row: ExpertRowView) => Promise<string | undefined>,
+  onFinish: () => void, busy: boolean,
+}): ReactNode {
+  const { sheet, t, onClose, onSave, onFinish, busy } = props
+  const isCreate = sheet.kind === 'create'
+  const draftKey = isCreate ? 'bcp.expert.draft.create' : `bcp.expert.draft.edit.${sheet.expert.id}`
+  const initial = useMemo<{ draft: ExpertRowView, restored: boolean }>(() => {
+    const fallback: ExpertRowView = isCreate
+      // 新建时预填 prompt 模板，降低上手门槛（可自行改写或清空）。
+      ? { ...EMPTY_EXPERT, promptMd: PROMPT_TEMPLATE }
+      : sheet.expert
+    let saved: string | null = null
+    try { saved = window.localStorage.getItem(draftKey) } catch { saved = null }
+    if (saved !== null) {
+      try {
+        const parsed = JSON.parse(saved) as Partial<ExpertRowView>
+        if (parsed !== null && typeof parsed === 'object' && typeof parsed.name === 'string') {
+          return { draft: { ...fallback, ...parsed }, restored: true }
+        }
+      } catch { /* corrupt draft ignored */ }
+    }
+    return { draft: fallback, restored: false }
+  }, [draftKey, isCreate, sheet])
+  const [draft, setDraft] = useState(initial.draft)
+  const [restored, setRestored] = useState(initial.restored)
+  const [localError, setLocalError] = useState('')
+  const [step, setStep] = useState<0 | 1 | 2>(0)
+  const [initDoc, setInitDoc] = useState('')
+  const [stepBusy, setStepBusy] = useState(false)
+  const [initCandidates, setInitCandidates] = useState<DerivedCandView[]>([])
+  const [initIngested, setInitIngested] = useState(false)
+  const [trialScene, setTrialScene] = useState('')
+  const [trialCandidates, setTrialCandidates] = useState<DerivedCandView[]>([])
+
+  // 草稿暂存：字段变化即写 localStorage（量小，无需节流）。
+  useEffect(() => {
+    try { window.localStorage.setItem(draftKey, JSON.stringify(draft)) } catch { /* quota ignored */ }
+  }, [draft, draftKey])
+  const clearDraft = (): void => {
+    try { window.localStorage.removeItem(draftKey) } catch { /* ignored */ }
+  }
+
+  const patch = (p: Partial<ExpertRowView>): void => setDraft(prev => ({ ...prev, ...p }))
+  const idReadOnly = !isCreate
+  const normalizeQuick = (): string[] =>
+    draft.quickPrompts.map(line => line.trim()).filter(line => line.length > 0)
+  /** 第一步保存：编辑模式直接落库生效；新建模式落库后进入第 2 步。 */
+  const saveBasic = async (): Promise<void> => {
+    if (busy) return
+    const name = draft.name.trim()
+    if (name.length === 0) { setLocalError(t('expertNameRequired')); return }
+    // id 留空时由名称转 slug；纯中文等无法转写的情况自动兜底生成，避免误报必填。
+    let id = draft.id.trim()
+    if (!idReadOnly && id.length === 0) {
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '')
+      id = slug.length > 0 ? slug : `expert-${Date.now().toString(36)}`
+    }
+    setLocalError('')
+    const next: ExpertRowView = { ...draft, name, id, quickPrompts: normalizeQuick() }
+    setDraft(next)
+    // 服务端错误回显在编辑器内（面板级错误会被遮罩挡住）。
+    const failure = await onSave(next)
+    if (failure !== undefined && failure.length > 0) { setLocalError(failure); return }
+    clearDraft()
+    setRestored(false)
+    if (isCreate) setStep(1)
+  }
+
+  /** 新建第 2 步：把粘贴的团队经验文档 AI 提炼为候选（不直接入库）。 */
+  const deriveInit = async (): Promise<void> => {
+    if (stepBusy || initDoc.trim().length === 0) return
+    setStepBusy(true); setLocalError('')
+    try {
+      const payload = await post('/bcp/api/experts/derive', {
+        expertId: draft.id, transcript: initDoc,
+        instruction: '把以下团队经验文档提炼为结构化知识条目',
+      })
+      const raw = Array.isArray(payload['candidates']) ? payload['candidates'] : []
+      setInitCandidates(raw.map(normalizeCand).filter(item => item.title.length > 0))
+    } catch (caught) {
+      setLocalError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setStepBusy(false)
+    }
+  }
+  /** 新建第 2 步：确认后的候选批量入库（立即生效）。 */
+  const commitInit = async (): Promise<void> => {
+    if (stepBusy) return
+    const entries = initCandidates
+      .filter(item => item.title.trim().length > 0 && item.content.trim().length > 0)
+      .map(item => ({
+        type: item.type, title: item.title, content: item.content, tags: item.tags,
+        ...(item.evidence.length > 0 ? { evidence: item.evidence } : {}),
+      }))
+    if (entries.length === 0) { setStep(2); return }
+    setStepBusy(true); setLocalError('')
+    try {
+      await post('/bcp/api/experts/ingest', { id: draft.id, entries, source: { note: '新建专家初始化' } })
+      setInitIngested(true)
+      setInitCandidates([])
+    } catch (caught) {
+      setLocalError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setStepBusy(false)
+    }
+  }
+  /** 新建第 3 步：假设场景试研判（只预览候选，不入库）。 */
+  const runTrial = async (): Promise<void> => {
+    if (stepBusy || trialScene.trim().length === 0) return
+    setStepBusy(true); setLocalError('')
+    try {
+      const payload = await post('/bcp/api/experts/derive', { expertId: draft.id, transcript: trialScene })
+      const raw = Array.isArray(payload['candidates']) ? payload['candidates'] : []
+      setTrialCandidates(raw.map(normalizeCand).filter(item => item.title.length > 0))
+    } catch (caught) {
+      setLocalError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setStepBusy(false)
+    }
+  }
+
+  const candCard = (item: DerivedCandView, index: number): ReactNode => (
+    <div key={`${index}-${item.title}`} style={{ border: '1px solid var(--border-default,rgba(0,0,0,.12))',
+      borderRadius: 8, padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999,
+          background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{knowledgeTypeLabel(item.type)}</span>
+        <b style={{ fontSize: 13 }}>{item.title}</b>
+        {item.tags.map(tag => (
+          <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
+        ))}
+      </div>
+      <div style={{ fontSize: 12, lineHeight: 1.6 }}>{item.content}</div>
+      {item.evidence.length > 0 && (
+        <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>📎 {item.evidence}</div>
+      )}
+    </div>
+  )
+
+  const basicFields = (
+    <>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', gap: 12 }}>
+        <label style={{ fontSize: 12 }}>{t('expertName')} *
+          <input style={{ ...inputStyle, marginTop: 4 }} value={draft.name}
+            onChange={e => patch({ name: e.target.value })} />
+        </label>
+        <label style={{ fontSize: 12 }}>
+          {t('expertId')}
+          {idReadOnly ? `（${t('expertIdReadonly')}）` : '（小写字母/数字/连字符，留空自动生成）'}
           <input style={{ ...inputStyle, marginTop: 4 }} value={draft.id} disabled={idReadOnly}
             onChange={e => patch({ id: e.target.value.toLowerCase() })} placeholder="my-expert" />
         </label>
-        <label style={{ fontSize: 12 }}>{t('expertName')}
-          <input style={{ ...inputStyle, marginTop: 4 }} value={draft.name}
-            onChange={e => patch({ name: e.target.value })} />
+        <label style={{ fontSize: 12 }}>{t('expertCategory')}
+          <input style={{ ...inputStyle, marginTop: 4 }} value={draft.category} list="expert-category-options"
+            onChange={e => patch({ category: e.target.value })} placeholder={t('expertCategoryPlaceholder')} />
+          <datalist id="expert-category-options">
+            {props.categories.map(name => <option key={name} value={name} />)}
+          </datalist>
         </label>
         <label style={{ fontSize: 12 }}>{t('expertProfession')}
           <input style={{ ...inputStyle, marginTop: 4 }} value={draft.profession}
             onChange={e => patch({ profession: e.target.value })} />
         </label>
-        <label style={{ fontSize: 12 }}>{t('expertDesc')}
-          <input style={{ ...inputStyle, marginTop: 4 }} value={draft.description}
-            onChange={e => patch({ description: e.target.value })} />
-        </label>
-        <label style={{ fontSize: 12 }}>{t('expertFamilies')}（逗号分隔，如 02,03,07）
-          <input style={{ ...inputStyle, marginTop: 4 }}
-            value={draft.match.moduleFamilies.join(',')}
-            onChange={e => patch({ match: { ...draft.match,
-              moduleFamilies: e.target.value.split(/[,，]/u).map(x => x.trim()).filter(Boolean) } })} />
-        </label>
-        <label style={{ fontSize: 12 }}>{t('expertKeywords')}（逗号分隔）
-          <input style={{ ...inputStyle, marginTop: 4 }}
-            value={draft.match.keywords.join(',')}
-            onChange={e => patch({ match: { ...draft.match,
-              keywords: e.target.value.split(/[,，]/u).map(x => x.trim()).filter(Boolean) } })} />
-        </label>
-        <div style={{ fontSize: 12 }}>{t('expertQuick')}
-          {[0, 1, 2].map(i => (
-            <input key={i} style={{ ...inputStyle, marginTop: 4 }} value={draft.quickPrompts[i] ?? ''}
-              onChange={e => {
-                const next = [...draft.quickPrompts]
-                next[i] = e.target.value
-                patch({ quickPrompts: next })
-              }} />
-          ))}
-        </div>
-        <label style={{ fontSize: 12 }}>prompt.md
-          <button type="button" style={{ ...ghostButton, marginLeft: 8 }}
-            onClick={() => patch({ promptMd: PROMPT_TEMPLATE })}>{t('expertFillTemplate')}</button>
-          <textarea style={{ ...inputStyle, height: 240, marginTop: 4, padding: 10,
-            fontFamily: 'monospace', lineHeight: 1.5, resize: 'vertical' }}
-            value={draft.promptMd} onChange={e => patch({ promptMd: e.target.value })} />
-        </label>
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-          <button type="button" style={ghostButton} onClick={onClose}>{t('cancel')}</button>
-          <button type="button" style={primaryButton} disabled={busy}
-            onClick={() => onSave(draft)}>{t('save')}</button>
-        </div>
       </div>
+      <label style={{ fontSize: 12 }}>{t('expertDesc')}
+        <input style={{ ...inputStyle, marginTop: 4 }} value={draft.description}
+          onChange={e => patch({ description: e.target.value })} />
+      </label>
+      <label style={{ fontSize: 12 }}>{t('expertQuickTitle')}
+        <span style={{ marginLeft: 6, fontWeight: 400, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertQuickHint')}</span>
+        <textarea style={{ ...inputStyle, height: 72, marginTop: 4, padding: 8, lineHeight: 1.6, resize: 'vertical' }}
+          value={draft.quickPrompts.join('\n')} placeholder={'研判该数据源的资金流向\n核查可疑链路的关联账户'}
+          onChange={e => patch({ quickPrompts: e.target.value.split('\n') })} />
+      </label>
+      <label style={{ fontSize: 12, display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+        <input type="checkbox" style={{ marginTop: 2 }} checked={draft.autoIngest !== false}
+          onChange={e => patch({ autoIngest: e.target.checked })} />
+        <span>
+          {t('autoIngestLabel')}
+          <span style={{ display: 'block', fontWeight: 400, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+            {t('autoIngestHint')}
+          </span>
+        </span>
+      </label>
+      <label style={{ fontSize: 12 }}>prompt.md
+        <button type="button" style={{ ...ghostButton, marginLeft: 8 }}
+          onClick={() => patch({ promptMd: PROMPT_TEMPLATE })}>{t('expertFillTemplate')}</button>
+        <textarea style={{ ...inputStyle, height: 200, marginTop: 4, padding: 10,
+          fontFamily: 'monospace', lineHeight: 1.5, resize: 'vertical' }}
+          value={draft.promptMd} placeholder={t('expertPromptPlaceholder')}
+          onChange={e => patch({ promptMd: e.target.value })} />
+      </label>
+    </>
+  )
+
+  const stepTitles = [t('createStepBasic'), t('createStepInit'), t('createStepTrial')]
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.42)', display: 'flex',
+      justifyContent: 'flex-end', zIndex: 60 }}>
+      <div style={{ width: 'min(640px,94vw)', height: '100vh', boxSizing: 'border-box', overflow: 'auto', padding: 22,
+        borderRadius: '12px 0 0 12px', background: 'var(--bg-primary,#fff)', color: 'var(--fg-primary,#111)',
+        boxShadow: '-8px 0 24px rgba(0,0,0,.12)',
+        display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 17 }}>
+            {isCreate ? t('expertCreate') : t('expertEdit')}
+            <span style={{ marginLeft: 10, fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
+              borderRadius: 999, padding: '2px 8px', verticalAlign: 'middle' }}>
+              {t('expertActiveBadge')} v{draft.version}
+            </span>
+          </h2>
+          <button type="button" style={ghostButton} onClick={onClose}>{t('expertClose')}</button>
+        </header>
+        {isCreate && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {stepTitles.map((label, index) => (
+              <span key={label} style={{
+                fontSize: 12, padding: '3px 10px', borderRadius: 999,
+                background: index === step ? 'var(--accent,#2563eb)' : 'var(--bg-secondary,rgba(0,0,0,.06))',
+                color: index === step ? '#fff' : 'var(--fg-secondary,#6b7280)',
+              }}>{label}</span>
+            ))}
+          </div>
+        )}
+        {sheet.kind === 'edit' && sheet.expert.builtin && (
+          <div style={{ fontSize: 12, color: '#2563eb', background: 'rgba(37,99,235,.08)',
+            borderRadius: 8, padding: '6px 10px' }}>{t('expertEditableNote')}</div>
+        )}
+        {restored && (
+          <div style={{ fontSize: 12, color: '#b45309', background: 'rgba(217,119,6,.08)',
+            borderRadius: 8, padding: '6px 10px' }}>↩ {t('expertDraftRestored')}</div>
+        )}
+        {step === 0 && basicFields}
+        {step === 1 && (
+          <>
+            <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+              {t('createInitHint')}
+            </div>
+            <textarea style={{ ...inputStyle, height: 160, padding: 10, lineHeight: 1.6, resize: 'vertical' }}
+              value={initDoc} placeholder={'粘贴团队已有经验文档，如话术黑话表、核查清单……'}
+              onChange={e => setInitDoc(e.target.value)} />
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" style={ghostButton} disabled={stepBusy || initDoc.trim().length === 0}
+                onClick={() => { void deriveInit() }}>{t('chipIngestNow')}</button>
+              <button type="button" style={ghostButton} disabled={stepBusy} onClick={() => setStep(2)}>
+                {t('createSkip')}
+              </button>
+            </div>
+            {initCandidates.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>
+                  {t('ingestReviewTitle')}（{initCandidates.length}）
+                </div>
+                {initCandidates.map(candCard)}
+                <button type="button" style={primaryButton} disabled={stepBusy}
+                  onClick={() => { void commitInit() }}>{t('pendingConfirmAll')}</button>
+              </div>
+            )}
+            {initIngested && (
+              <div style={{ fontSize: 12, color: '#15803d', background: 'rgba(22,163,74,.08)',
+                borderRadius: 8, padding: '6px 10px' }}>✓ {t('pendingConfirmed')} · {t('ingestDoneHint')}</div>
+            )}
+          </>
+        )}
+        {step === 2 && (
+          <>
+            <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+              {t('createTrialHint')}
+            </div>
+            <textarea style={{ ...inputStyle, height: 90, padding: 10, lineHeight: 1.6, resize: 'vertical' }}
+              value={trialScene} placeholder={'例如：某账户半夜频繁转账给多个新开户账户，金额接近整数……'}
+              onChange={e => setTrialScene(e.target.value)} />
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" style={ghostButton} disabled={stepBusy || trialScene.trim().length === 0}
+                onClick={() => { void runTrial() }}>{t('createTrialRun')}</button>
+              <button type="button" style={primaryButton} disabled={stepBusy} onClick={onFinish}>
+                {t('createFinish')}
+              </button>
+            </div>
+            {trialCandidates.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>
+                  {t('ingestReviewTitle')}（{trialCandidates.length}）· {t('createTrialOnlyPreview')}
+                </div>
+                {trialCandidates.map(candCard)}
+              </div>
+            )}
+          </>
+        )}
+        {step === 0 && localError.length > 0 && <div style={{ fontSize: 12, color: '#b91c1c' }}>{localError}</div>}
+        {step !== 0 && localError.length > 0 && <div style={{ fontSize: 12, color: '#b91c1c' }}>{localError}</div>}
+        {step === 0 && (
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+            <button type="button" style={ghostButton} onClick={onClose}>{t('cancel')}</button>
+            <button type="button" style={primaryButton} disabled={busy}
+              onClick={() => { void saveBasic() }}>
+              {isCreate ? t('createNext') : t('save')}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** 版本历史行（GET experts/versions，服务端字段为 savedAt）。 */
+interface ExpertVersionView {
+  version: number
+  savedAt: string
+  note: string
+}
+
+/** 详情抽屉：基本信息 + prompt 预览 + 知识条目编辑 + 版本回滚 + 操作日志。 */
+function ExpertDetailSheet(props: {
+  id: string, t: (key: ForensicsLocaleKey) => string, busy: boolean,
+  onClose: () => void, onChanged: () => Promise<void> | void,
+}): ReactNode {
+  const { t, onClose } = props
+  const [expert, setExpert] = useState<ExpertRowView | undefined>(undefined)
+  const [versions, setVersions] = useState<ExpertVersionView[]>([])
+  const [logs, setLogs] = useState<AuditEntry[]>([])
+  const [pending, setPending] = useState<PendingEntryView[]>([])
+  const [guidance, setGuidance] = useState('')
+  const [tab, setTab] = useState<'prompt' | 'guidance'>('prompt')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState<KnowledgeEntryView | undefined>(undefined)
+  const [confirm, setConfirm] = useState<{ text: string, run: () => Promise<void> } | undefined>(undefined)
+
+  const reload = async (): Promise<void> => {
+    try {
+      const payload = await callApi(`/bcp/api/experts/detail?id=${encodeURIComponent(props.id)}`)
+      setExpert(toRowView((payload.expert ?? {}) as Record<string, unknown>))
+      setVersions(Array.isArray(payload.versions) ? payload.versions as ExpertVersionView[] : [])
+      const audit = await callApi('/bcp/api/audit?action=expert.*&limit=200')
+      const entries = (Array.isArray(audit.entries) ? audit.entries : []) as AuditEntry[]
+      setLogs(entries.filter(entry => entry['expert'] === props.id))
+      // 待确认池与合成提示词并行拉取；失败不阻断主数据（旧服务端可能无这两个端点）。
+      const [pendingPayload, guidancePayload] = await Promise.all([
+        callApi(`/bcp/api/experts/pending?id=${encodeURIComponent(props.id)}`).catch(() => ({ entries: [] }) as Record<string, unknown>),
+        callApi(`/bcp/api/experts/guidance?id=${encodeURIComponent(props.id)}`).catch(() => ({ guidance: '' }) as Record<string, unknown>),
+      ])
+      setPending(Array.isArray(pendingPayload.entries) ? pendingPayload.entries as PendingEntryView[] : [])
+      setGuidance(typeof guidancePayload.guidance === 'string' ? guidancePayload.guidance : '')
+      setError('')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    }
+  }
+  useEffect(() => { void reload() }, [props.id])
+
+  const run = async (action: () => Promise<void>): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await action()
+      await reload()
+      await props.onChanged()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setBusy(false)
+      setConfirm(undefined)
+      setEditing(undefined)
+    }
+  }
+
+  const saveEntry = (entry: KnowledgeEntryView): void => {
+    void run(async () => {
+      await post('/bcp/api/experts/knowledge', entry.id.length === 0
+        ? { op: 'add', id: props.id, type: entry.type, title: entry.title, content: entry.content, tags: entry.tags }
+        : { op: 'update', id: props.id, entryId: entry.id,
+            type: entry.type, title: entry.title, content: entry.content, tags: entry.tags })
+    })
+  }
+  const removeEntry = (entry: KnowledgeEntryView): void => {
+    setConfirm({
+      text: `删除知识「${entry.title}」？`,
+      run: async () => {
+        await post('/bcp/api/experts/knowledge', { op: 'remove', id: props.id, entryId: entry.id })
+      },
+    })
+  }
+  const rollback = (version: number): void => {
+    setConfirm({
+      text: t('expertRollbackConfirm'),
+      run: async () => {
+        await post('/bcp/api/experts/rollback', { id: props.id, version })
+      },
+    })
+  }
+  /** 待确认池：按条（或全部）确认入库 / 丢弃。确认走服务端快照路径，立即生效。 */
+  const confirmPending = (entryIds: string[]): void => {
+    setConfirm({
+      text: `确认入库 ${entryIds.length} 条候选知识？入库后下一轮研判立即生效。`,
+      run: async () => {
+        await post('/bcp/api/experts/pending', { id: props.id, op: 'confirm', entryIds })
+      },
+    })
+  }
+  const discardPending = (entryIds: string[]): void => {
+    setConfirm({
+      text: `丢弃 ${entryIds.length} 条候选知识？`,
+      run: async () => {
+        await post('/bcp/api/experts/pending', { id: props.id, op: 'discard', entryIds })
+      },
+    })
+  }
+
+  const groups = new Map<string, KnowledgeEntryView[]>()
+  for (const entry of expert?.knowledge ?? []) {
+    const list = groups.get(entry.type) ?? []
+    list.push(entry)
+    groups.set(entry.type, list)
+  }
+
+  /** Shared editor form for an existing entry (editing.id = entry id) and a
+   * manual new entry (editing.id = ''). */
+  const entryForm = (entry: KnowledgeEntryView): ReactNode => (
+    <>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <select style={{ ...inputStyle, width: 130 }} value={entry.type}
+          onChange={e => setEditing({ ...entry, type: e.target.value as KnowledgeEntryView['type'] })}>
+          {KNOWLEDGE_TYPE_OPTIONS.map(option => (
+            <option key={option.value} value={option.value}>{option.zh}</option>
+          ))}
+        </select>
+        <input style={{ ...inputStyle, flex: 1 }} value={entry.title} placeholder="标题，如：料子"
+          onChange={e => setEditing({ ...entry, title: e.target.value })} />
+      </div>
+      <textarea style={{ ...inputStyle, minHeight: 64, resize: 'vertical', lineHeight: 1.5 }}
+        value={entry.content} placeholder="知识内容：含义、识别特征、如何用于研判"
+        onChange={e => setEditing({ ...entry, content: e.target.value })} />
+      <ChipInput ariaLabel={t('ingestTagsLabel')} value={entry.tags}
+        onChange={tags => setEditing({ ...entry, tags })} />
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <button type="button" style={ghostButton} onClick={() => setEditing(undefined)}>{t('cancel')}</button>
+        <button type="button" style={primaryButton} disabled={busy}
+          onClick={() => saveEntry(entry)}>{t('save')}</button>
+      </div>
+    </>
+  )
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.42)', display: 'flex',
+      alignItems: 'center', justifyContent: 'center', zIndex: 60 }}>
+      <div style={{ width: 'min(860px,94vw)', maxHeight: '90vh', boxSizing: 'border-box', overflow: 'auto', padding: 22,
+        borderRadius: 12, background: 'var(--bg-primary,#fff)', color: 'var(--fg-primary,#111)',
+        display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 17 }}>{t('expertDetails')}</h2>
+          <button type="button" style={ghostButton} onClick={onClose}>{t('expertClose')}</button>
+        </header>
+        {error.length > 0 && <div style={{ fontSize: 12, color: '#b91c1c' }}>{error}</div>}
+        {expert === undefined
+          ? <span style={{ fontSize: 13, color: 'var(--fg-secondary,#6b7280)' }}>{t('loading')}</span>
+          : (
+            <>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0,1fr))', gap: 10, fontSize: 13 }}>
+                <div><span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertName')}</span><div><b>{expert.name}</b>{expert.builtin ? <span style={{ marginLeft: 6, fontSize: 11, color: '#2563eb' }}>{t('expertBuiltin')}</span> : null}</div></div>
+                <div><span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertCategory')}</span><div>{expert.category || '—'}</div></div>
+                <div><span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertVersion')}</span><div>v{expert.version}</div></div>
+                <div><span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertProfession')}</span><div>{expert.profession || '—'}</div></div>
+                <div style={{ gridColumn: 'span 2' }}><span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertDesc')}</span><div>{expert.description || '—'}</div></div>
+              </div>
+              <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0, fontSize: 14 }}>{t('expertPromptPreview')}</h3>
+                  <span style={{ flex: 1 }} />
+                  {(['prompt', 'guidance'] as const).map(key => (
+                    <button key={key} type="button" style={{ ...ghostButton,
+                      background: tab === key ? 'var(--accent,#2563eb)' : 'transparent',
+                      color: tab === key ? '#fff' : 'inherit',
+                      borderColor: tab === key ? 'transparent' : undefined }}
+                      onClick={() => setTab(key)}>
+                      {key === 'prompt' ? 'prompt.md' : t('expertGuidanceTab')}
+                    </button>
+                  ))}
+                </div>
+                {tab === 'prompt' ? (
+                  <>
+                    <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+                      {t('expertPromptHint')}
+                    </div>
+                    <pre style={{ margin: 0, fontSize: 12, lineHeight: 1.6, whiteSpace: 'pre-wrap',
+                      maxHeight: 180, overflow: 'auto', background: 'var(--bg-secondary,rgba(0,0,0,.04))',
+                      borderRadius: 8, padding: 10 }}>{expert.promptMd || '—'}</pre>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+                      {t('expertGuidanceHint')}
+                    </div>
+                    <pre style={{ margin: 0, fontSize: 12, lineHeight: 1.6, whiteSpace: 'pre-wrap',
+                      maxHeight: 260, overflow: 'auto', background: 'var(--bg-secondary,rgba(0,0,0,.04))',
+                      borderRadius: 8, padding: 10 }}>{guidance || '—'}</pre>
+                  </>
+                )}
+              </section>
+              {pending.length > 0 && (
+                <section style={{ display: 'flex', flexDirection: 'column', gap: 8,
+                  border: '1px solid rgba(217,119,6,.4)', borderRadius: 8, padding: 10,
+                  background: 'rgba(217,119,6,.05)' }}>
+                  <h3 style={{ margin: 0, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {t('pendingTitle')}（{pending.length}）
+                    <span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)', fontWeight: 400 }}>{t('autoIngestShort')}</span>
+                    <span style={{ flex: 1 }} />
+                    <button type="button" style={ghostButton} disabled={busy}
+                      onClick={() => confirmPending(pending.map(item => item.id))}>{t('pendingConfirmAll')}</button>
+                  </h3>
+                  {pending.map(item => (
+                    <div key={item.id} style={{ border: '1px solid var(--border-default,rgba(0,0,0,.12))',
+                      borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 6,
+                      background: 'var(--bg-primary,#fff)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999,
+                          background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{knowledgeTypeLabel(item.type)}</span>
+                        <b style={{ fontSize: 13 }}>{item.title}</b>
+                        {item.tags.map(tag => (
+                          <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
+                        ))}
+                        <span style={{ flex: 1 }} />
+                        <button type="button" style={ghostButton} disabled={busy}
+                          onClick={() => confirmPending([item.id])}>{t('pendingConfirm')}</button>
+                        <button type="button" style={ghostButton} disabled={busy}
+                          onClick={() => discardPending([item.id])}>{t('pendingDiscard')}</button>
+                      </div>
+                      <div style={{ fontSize: 12, lineHeight: 1.6 }}>{item.content}</div>
+                      {item.evidence !== undefined && item.evidence.length > 0 && (
+                        <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>
+                          📎 {t('ingestEvidenceLabel')}：{item.evidence}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </section>
+              )}
+              <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <h3 style={{ margin: 0, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {t('expertKnowledge')}（{expert.knowledge.length} {t('expertKnowledgeCount')}）
+                  <button type="button" style={ghostButton} disabled={busy}
+                    onClick={() => setEditing(EMPTY_ENTRY)}>＋ 添加条目</button>
+                </h3>
+                {editing?.id.length === 0 && (
+                  <div style={{ border: '1px solid #2563eb', borderRadius: 8, padding: 10,
+                    display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {entryForm(editing)}
+                  </div>
+                )}
+                {expert.knowledge.length === 0 && editing?.id.length !== 0 && (
+                  <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertKnowledgeEmpty')}</div>
+                )}
+                {[...groups.entries()].map(([type, entries]) => (
+                  <div key={type} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-secondary,#6b7280)' }}>
+                      {knowledgeTypeLabel(type)} · {entries.length}
+                    </div>
+                    {entries.map(entry => (
+                      <div key={entry.id} style={{ border: '1px solid var(--border-default,rgba(0,0,0,.12))',
+                        borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {editing?.id === entry.id ? (
+                          entryForm(editing)
+                        ) : (
+                          <>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999,
+                                background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{knowledgeTypeLabel(entry.type)}</span>
+                              <b style={{ fontSize: 13 }}>{entry.title}</b>
+                              {entry.tags.map(tag => (
+                                <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
+                              ))}
+                              <span style={{ flex: 1 }} />
+                              <button type="button" style={ghostButton} disabled={busy}
+                                onClick={() => setEditing(entry)}>{t('edit')}</button>
+                              <button type="button" style={ghostButton} disabled={busy}
+                                onClick={() => removeEntry(entry)}>{t('delete')}</button>
+                            </div>
+                            <div style={{ fontSize: 12, lineHeight: 1.6 }}>{entry.content}</div>
+                            <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>
+                              {entry.source?.caseId !== undefined && entry.source.caseId.length > 0 ? `案件 ${entry.source.caseId} · ` : ''}
+                              {entry.source?.sessionId !== undefined && entry.source.sessionId.length > 0 ? `会话 ${entry.source.sessionId.slice(0, 8)} · ` : ''}
+                              {entry.source?.note !== undefined && entry.source.note.length > 0 ? `${entry.source.note} · ` : ''}
+                              {new Date(entry.updatedAt).toLocaleDateString('zh-CN', { hour12: false })}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </section>
+              <section style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <h3 style={{ margin: 0, fontSize: 14 }}>{t('expertRollback')}</h3>
+                {expert !== undefined && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                    <b>v{expert.version}</b>
+                    <span style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
+                      borderRadius: 999, padding: '1px 8px' }}>{t('expertActiveBadge')}</span>
+                  </div>
+                )}
+                {versions.length === 0
+                  ? <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertLogEmpty')}</div>
+                  : versions.map(item => (
+                    <div key={item.version} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                      <b>v{item.version}</b>
+                      {expert !== undefined && item.version === expert.version && (
+                        <span style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
+                          borderRadius: 999, padding: '1px 8px' }}>{t('expertActiveBadge')}</span>
+                      )}
+                      <span style={{ color: 'var(--fg-secondary,#6b7280)' }}>{new Date(item.savedAt).toLocaleString('zh-CN', { hour12: false })}</span>
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.note}</span>
+                      {item.version !== expert.version && (
+                        <button type="button" style={ghostButton} disabled={busy}
+                          onClick={() => rollback(item.version)}>{t('expertRollbackTo')}</button>
+                      )}
+                    </div>
+                  ))}
+              </section>
+              <section style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <h3 style={{ margin: 0, fontSize: 14 }}>{t('expertActivityLog')}</h3>
+                {logs.length === 0
+                  ? <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertLogEmpty')}</div>
+                  : (
+                    <div style={{ maxHeight: 180, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {logs.map((entry, index) => (
+                        <div key={index} style={{ fontSize: 12, display: 'flex', gap: 8 }}>
+                          <span style={{ color: 'var(--fg-secondary,#6b7280)' }}>{formatAuditTime(entry.ts)}</span>
+                          <span>{entry.action}</span>
+                          <span style={{ color: 'var(--fg-secondary,#6b7280)' }}>{entry.user ?? ''}</span>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{auditDetail(entry)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+              </section>
+            </>
+          )}
+      </div>
+      <ConfirmDialog
+        open={confirm !== undefined} text={confirm?.text ?? ''} t={t} busy={busy}
+        onCancel={() => setConfirm(undefined)}
+        onConfirm={() => { if (confirm !== undefined) void run(confirm.run) }}
+      />
     </div>
   )
 }
@@ -857,12 +1594,20 @@ function ExpertsPanelInner({ t }: { t: (key: ForensicsLocaleKey) => string }): R
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [sheet, setSheet] = useState<ExpertSheet>({ kind: 'none' })
+  const [detail, setDetail] = useState<DetailSheet>({ kind: 'none' })
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [confirm, setConfirm] = useState<{ text: string, run: () => Promise<void> } | undefined>(undefined)
   const [flash, setFlash] = useFlash()
+  // 列表筛选：范围（全部/内置/自建）+ 分类 + 关键词搜索。
+  const [scope, setScope] = useState<'all' | 'builtin' | 'custom'>('all')
+  const [category, setCategory] = useState('')
+  const [search, setSearch] = useState('')
 
   const reload = async (): Promise<void> => {
     try {
       const payload = await callApi('/bcp/api/experts')
-      setRows((payload.experts ?? []) as ExpertRowView[])
+      const raw = (Array.isArray(payload['experts']) ? payload['experts'] : []) as Array<Record<string, unknown>>
+      setRows(raw.map(toRowView))
       setError('')
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
@@ -870,71 +1615,137 @@ function ExpertsPanelInner({ t }: { t: (key: ForensicsLocaleKey) => string }): R
   }
   useEffect(() => { void reload() }, [])
 
-  const save = async (draft: ExpertRowView): Promise<void> => {
-    if (busy) return
+  const categories = [...new Set(rows.map(row => row.category).filter(name => name.length > 0))]
+  const keyword = search.trim().toLowerCase()
+  const visible = rows.filter(row => {
+    if (scope === 'builtin' && !row.builtin) return false
+    if (scope === 'custom' && row.builtin) return false
+    if (category.length > 0 && row.category !== category) return false
+    if (keyword.length > 0) {
+      const haystack = `${row.name} ${row.id} ${row.description} ${row.category} ${row.match.keywords.join(' ')}`.toLowerCase()
+      if (!haystack.includes(keyword)) return false
+    }
+    return true
+  })
+
+  const save = async (draft: ExpertRowView): Promise<string | undefined> => {
+    if (busy) return undefined
     setBusy(true)
     try {
       const op = sheet.kind === 'edit' ? 'update' : 'create'
-      await callApi('/bcp/api/experts', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ op, ...draft }) })
-      setSheet({ kind: 'none' })
+      await post('/bcp/api/experts', { op, ...draft })
+      // 编辑保存后立即生效并关闭；新建走三步向导，由向导「完成创建」时统一关闭。
+      if (sheet.kind === 'edit') setSheet({ kind: 'none' })
       setFlash(t('saved'))
       await reload()
+      return undefined
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
+      return caught instanceof Error ? caught.message : String(caught)
     } finally {
       setBusy(false)
     }
   }
-  const remove = async (row: ExpertRowView): Promise<void> => {
-    if (busy || row.builtin) return
-    setBusy(true)
-    try {
-      await callApi('/bcp/api/experts', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ op: 'delete', id: row.id }) })
-      setFlash(t('deleted'))
-      await reload()
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught))
-    } finally {
-      setBusy(false)
-    }
+  const requestRemove = (row: ExpertRowView): void => {
+    setConfirm({
+      text: t('expertDeleteConfirm'),
+      run: async () => {
+        await post('/bcp/api/experts', { op: 'delete', id: row.id })
+        setFlash(t('deleted'))
+        await reload()
+      },
+    })
   }
+
+  const scopeButton = (id: 'all' | 'builtin' | 'custom', label: string): ReactNode => (
+    <button type="button" onClick={() => setScope(id)} style={{
+      ...ghostButton,
+      background: scope === id ? 'var(--accent,#2563eb)' : 'transparent',
+      color: scope === id ? '#fff' : 'inherit',
+      borderColor: scope === id ? 'transparent' : undefined,
+    }}>{label}</button>
+  )
 
   return (
     <PanelFrame title={t('expertPanel')} subtitle={t('expertPanelHint')}>
       {flash.length > 0 ? <div style={{ fontSize: 12, color: '#15803d' }}>{flash}</div> : null}
       {error.length > 0 ? <div style={{ fontSize: 12, color: '#b91c1c' }}>{error}</div> : null}
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 10 }}>
+      <div style={{ display: 'flex', gap: 10, width: '100%', flexWrap: 'wrap', alignItems: 'center' }}>
+        {scopeButton('all', t('expertFilterAll'))}
+        {scopeButton('builtin', t('expertFilterBuiltin'))}
+        {scopeButton('custom', t('expertFilterCustom'))}
+        <select style={{ ...inputStyle, width: 150 }} value={category}
+          onChange={event => setCategory(event.target.value)}>
+          <option value=''>{t('expertCategory')}：{t('expertFilterAll')}</option>
+          {categories.map(name => <option key={name} value={name}>{name}</option>)}
+        </select>
+        <input style={{ ...inputStyle, width: 220 }} value={search} placeholder={t('expertSearchAll')}
+          onChange={event => setSearch(event.target.value)} />
+        <span style={{ flex: 1 }} />
+        <button type="button" style={ghostButton} onClick={() => setWizardOpen(true)}>
+          {t('ingestTitle')}
+        </button>
         <button type="button" style={primaryButton} onClick={() => setSheet({ kind: 'create' })}>{t('expertCreate')}</button>
       </div>
       <table style={tableStyle}>
         <thead><tr>
-          <th style={cellStyle}>{t('expertName')}</th><th style={cellStyle}>{t('expertProfession')}</th>
-          <th style={cellStyle}>{t('expertFamilies')}</th><th style={cellStyle}>{t('expertOperations')}</th>
+          <th style={cellStyle}>{t('expertName')}</th><th style={cellStyle}>{t('expertCategory')}</th>
+          <th style={cellStyle}>{t('expertProfession')}</th><th style={cellStyle}>{t('expertVersion')}</th>
+          <th style={cellStyle}>{t('expertKnowledge')}</th><th style={cellStyle}>{t('expertOperations')}</th>
         </tr></thead>
         <tbody>
-          {rows.map(row => (
+          {visible.map(row => (
             <tr key={row.id}>
               <td style={cellStyle}><b>{row.name}</b>{row.builtin
                 ? <span style={{ marginLeft: 6, fontSize: 11, color: '#2563eb' }}>{t('expertBuiltin')}</span>
                 : null}<div style={{ fontSize: 11, color: '#6b7280' }}>{row.id}</div></td>
+              <td style={cellStyle}>{row.category || '—'}</td>
               <td style={cellStyle}>{row.profession || '—'}</td>
-              <td style={cellStyle}>{row.match.moduleFamilies.length > 0
-                ? row.match.moduleFamilies.join(' / ') : '—'}</td>
+              <td style={cellStyle}>v{row.version}
+                {(row.pendingCount ?? 0) > 0 && (
+                  <span title={t('pendingTitle')} style={{ marginLeft: 6, fontSize: 11,
+                    color: '#fff', background: '#d97706', borderRadius: 999, padding: '1px 7px' }}>
+                    {row.pendingCount} {t('pendingCount')}
+                  </span>
+                )}
+              </td>
+              <td style={cellStyle}>{row.knowledge.length}</td>
               <td style={cellStyle}>
-                <button type="button" style={ghostButton} disabled={row.builtin || busy}
+                <button type="button" style={ghostButton} onClick={() => setDetail({ kind: 'open', id: row.id })}>
+                  {t('expertDetails')}
+                </button>
+                <button type="button" style={{ ...ghostButton, marginLeft: 6 }} disabled={busy}
                   onClick={() => setSheet({ kind: 'edit', expert: row })}>{t('edit')}</button>
-                <button type="button" style={{ ...ghostButton, marginLeft: 6 }} disabled={row.builtin || busy}
-                  onClick={() => { void remove(row) }}>{t('delete')}</button>
+                {row.builtin ? null : (
+                  <button type="button" style={{ ...ghostButton, marginLeft: 6 }} disabled={busy}
+                    onClick={() => requestRemove(row)}>{t('delete')}</button>
+                )}
               </td>
             </tr>
           ))}
         </tbody>
       </table>
-      <ExpertEditor sheet={sheet} t={t} busy={busy} onClose={() => setSheet({ kind: 'none' })} onSave={save} />
+      {sheet.kind !== 'none' && (
+        <ExpertEditor
+          key={sheet.kind === 'edit' ? sheet.expert.id : 'create'}
+          sheet={sheet} t={t} categories={categories} busy={busy}
+          onClose={() => setSheet({ kind: 'none' })} onSave={save}
+          onFinish={() => { setSheet({ kind: 'none' }); setFlash(t('saved')); void reload() }}
+        />
+      )}
+      {detail.kind === 'open' && (
+        <ExpertDetailSheet
+          id={detail.id} t={t} busy={busy}
+          onClose={() => setDetail({ kind: 'none' })} onChanged={reload}
+        />
+      )}
+      <ConfirmDialog
+        open={confirm !== undefined} text={confirm?.text ?? ''} t={t} busy={busy}
+        onCancel={() => setConfirm(undefined)}
+        onConfirm={() => { if (confirm !== undefined) { void confirm.run().finally(() => setConfirm(undefined)) } }}
+      />
+      <IngestWizard
+        open={wizardOpen} onClose={() => setWizardOpen(false)} t={t}
+      />
     </PanelFrame>
   )
 }

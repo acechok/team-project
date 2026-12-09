@@ -17,7 +17,7 @@ import { createServer, connect, type Server, type Socket } from 'node:net'
 export function isIpv4Loopback(host: string): boolean {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
   if (match === null) return false
-  return match.slice(1).every(part => {
+  return match.slice(1).every((part) => {
     const value = Number(part)
     return Number.isInteger(value) && value >= 0 && value <= 255
   }) && match[1] === '127'
@@ -59,7 +59,7 @@ export class LoopbackV6Forwarder {
     this.server = undefined
     if (server === undefined) return Promise.resolve()
     return new Promise((resolve) => {
-      server.close(() => resolve())
+      server.close(() =>{  resolve() })
     })
   }
 }

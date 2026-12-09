@@ -83,7 +83,7 @@ const LOGIN_LOCK_MS = 10 * 60 * 1000
  * sustained spray oscillates around the cap instead of climbing. */
 const LOGIN_FAILURE_TTL_MS = LOGIN_LOCK_MS * 2
 const LOGIN_FAILURES_CAP = 500
-const loginFailures = new Map<string, { count: number, lockedUntil: number, at: number }>()
+const loginFailures = new Map<string, { count: number; lockedUntil: number; at: number }>()
 
 /** Session ledger cap: every session lands in users.json, so an unbounded
  * ledger grows the persisted document without limit under repeated logins. */
@@ -320,7 +320,7 @@ export class UserStore {
    * log (the operator reads it there once, then is forced to change it).
    * @returns the bootstrap admin and its one-time password.
    */
-  ensureBootstrapAdminWithPassword(): { user: PublicUser, password: string } | undefined {
+  ensureBootstrapAdminWithPassword(): { user: PublicUser; password: string } | undefined {
     if (this.users.size > 0) return undefined
     const now = new Date().toISOString()
     const password = randomBytes(9).toString('base64url')
@@ -371,7 +371,7 @@ export class UserStore {
    * Verify credentials and mint a session.
    * @returns `{ user, cookie }` on success; a Chinese failure message on refusal.
    */
-  login(username: string, password: string): { user: PublicUser, cookie: string } | { error: string } {
+  login(username: string, password: string): { user: PublicUser; cookie: string } | { error: string } {
     const name = typeof username === 'string' ? username.trim() : ''
     const pass = typeof password === 'string' ? password : ''
     if (name.length === 0 || pass.length === 0) return { error: '用户名和密码不能为空' }
@@ -626,7 +626,7 @@ export class UserStore {
     // The forced-change path (fresh reset / bootstrap) just authenticated with
     // a one-time secret the caller may not know: an empty old password is
     // accepted only while the account is still flagged must_change_password.
-    const forced = record.must_change_password === true
+    const forced =  record.must_change_password
     if (!forced || oldPassword.length > 0) {
       if (!verifyPasswordStretched(oldPassword, record.password_hash)) {
         return { error: '当前密码不正确' }
@@ -686,7 +686,7 @@ function checkPasswordStrength(password: string): string | undefined {
   if (typeof password !== 'string' || password.length < 8) return '密码至少 8 位'
   if (password.length > MAX_PASSWORD) return '密码过长'
   const classes = [/[a-z]/u, /[A-Z]/u, /\d/u, /[^A-Za-z0-9]/u]
-    .filter((re) => re.test(password)).length
+    .filter(re => re.test(password)).length
   if (classes < 2) return '密码需包含至少两类字符（字母 / 数字 / 符号）'
   return undefined
 }

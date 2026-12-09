@@ -560,11 +560,17 @@
         // 事实来源，解析完轮询自己把新检材刷出来。
         const result = xhr.response || {}
         apiBust()
-        state.pending = [{
+        // 合并而不是整组覆盖：连着传几个包时，覆盖会把前几个还在解析的
+        // 占位从列表里抹掉（要等下一跳轮询才补回来，中间看着像丢了）。
+        const job = {
           id: result.importId ? String(result.importId) : 'local',
           name: result.name ? String(result.name) : file.name,
           startedAt: Number(result.startedAt) || Date.now(),
-        }]
+          // 登记时刻：轮询用它区分「这一帧服务端确实没有」与「请求发出后
+          // 才登记的占位」——后者不能被当成已完成结算掉。
+          addedAt: Date.now(),
+        }
+        state.pending = [job].concat(state.pending.filter((item) => item.id !== job.id))
         renderSide()
         ensurePendingTimer()
         toast('已上传，正在解析：' + (result.name || file.name), 'ok')
@@ -690,28 +696,42 @@
     }
   }
 
+  /** 串行化 imports 轮询：上一跳的重拉还没回来时，下一跳排队而不是并发。 */
+  let importSync = Promise.resolve()
+
   /**
    * 拉一次「宿主正在解析哪些包」，把左列占位对齐到服务端事实。
    *
-   * @returns `{ dropped }` — 之前有占位、现在没有了 = 这一轮解析结束（成功或
-   *   失败）。调用方据此重拉案件：成功的话新检材要立刻出现在列表里。
+   * @returns `{ finished }` — 上一轮还在占位上、这一轮服务端已经没有的包
+   *   （解析成功、失败都算结束）。调用方据此**立刻**重拉案件：让包一个个
+   *   落位，而不是等全部跑完——否则先完成的包会先「消失」，要等最后一件
+   *   结束或手动刷新才出现。
    */
-  async function syncImports() {
-    const had = state.pending.length > 0
+  function syncImports() {
+    const run = importSync.then(() => syncImportsOnce())
+    // 链上吞掉异常：一次失败不该让后续轮询永远卡在 rejected 状态。
+    importSync = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  async function syncImportsOnce() {
     if (state.caseId.length === 0) {
       state.pending = []
-      return { dropped: false }
+      return { finished: [] }
     }
+    // 请求发出时刻：之后才登记的占位（同一瞬间点了上传）不在这次响应的
+    // 快照里，不能被当成「已完成」结算掉。
+    const askedAt = Date.now()
     let payload = { imports: [] }
     try {
       payload = await api('imports', { caseId: state.caseId }, { fresh: true })
     } catch {
       // 老宿主没有 imports 端点，或网络抖动：保留当前占位，不要把用户正在
       // 等的进度条抹掉。回落成本地已知状态即可。
-      return { dropped: false }
+      return { finished: [] }
     }
     const rows = Array.isArray(payload.imports) ? payload.imports : []
-    state.pending = rows.map((row) => ({
+    const next = rows.map((row) => ({
       id: String(row.id || ''),
       name: String(row.name || 'BCP 数据包'),
       startedAt: Number(row.startedAt) || Date.now(),
@@ -719,17 +739,68 @@
       queued: row.queued === true,
       ahead: Number(row.ahead) || 0,
     })).filter((row) => row.id.length > 0)
+    const alive = new Set(next.map((row) => row.id))
+    // 「前面还有 N 个」按服务端返回的登记序（startedAt 升序：在跑的最前）
+    // 重算：排在自己之前的排队包个数。不要直接用服务端 ahead——那是按
+    // 「后面还有几个」反着算的，会出现第一个排队的显示 1、最后一个显示 0。
+    let queuedSeen = 0
+    for (const row of next) {
+      if (row.queued !== true) continue
+      row.ahead = queuedSeen
+      queuedSeen += 1
+    }
     // 后台解析失败：上传路径回了 202 之后，这是唯一能说「没成」的通道。
     // 每件失败只提示一次，轮询两秒一轮不至于反复弹。
     const failures = Array.isArray(payload.failures) ? payload.failures : []
+    const failed = new Set()
     for (const item of failures) {
       const id = String(item.id || '')
       if (id.length === 0 || state.reportedFailures.has(id)) continue
       state.reportedFailures.add(id)
+      failed.add(id)
       const why = item.message ? String(item.message) : String(item.code || '未知错误')
       toast('解析失败：' + (item.name ? String(item.name) : '检材包') + ' — ' + why, 'err')
     }
-    return { dropped: had && state.pending.length === 0 }
+    // 结算清单：服务端这一帧已经登记不到、且登记时间在本次请求之前的占位。
+    // 本地占位（id=local）没有服务端 id，永远不算结算。
+    const finished = state.pending
+      .filter((job) => job.id !== 'local' && Number(job.addedAt || 0) <= askedAt && !alive.has(job.id))
+      .map((job) => ({ id: job.id, name: (job.name || 'BCP 数据包'), failed: failed.has(job.id) }))
+    // 请求期间新登记的占位原样保留（服务端下一帧才看得到），不丢条目。
+    const late = state.pending.filter((job) => Number(job.addedAt || 0) > askedAt && !alive.has(job.id))
+    state.pending = next.concat(late)
+    return { finished }
+  }
+
+  /** 轮询一跳：对齐服务端；只要有包结束（成功或失败）就立刻把案件刷出来。 */
+  async function pollImports() {
+    const { finished } = await syncImports()
+    if (finished.length === 0) {
+      renderSide()
+      return
+    }
+    // 至少一件结束：重拉案件，让新检材从「解析中」落成正式条目。绿色高亮
+    // 给最新入库的那份。
+    let freshId = ''
+    try {
+      const payload = await api('cases', {}, { fresh: true })
+      const found = (payload.cases || []).find((item) => item.case.case_id === state.caseId)
+      const tasks = found && found.tasks ? found.tasks : []
+      if (tasks.length > 0) {
+        const newest = tasks.reduce((a, b) => (String(b.parsed_at || '') > String(a.parsed_at || '') ? b : a))
+        if (newest && newest.task_id) freshId = String(newest.task_id)
+      }
+    } catch {
+      // 拿不到最新 id 就不发光，正常落位。
+    }
+    await refreshCase(freshId)
+    // 解析挪到后台之后，弹窗早在几分钟前就关了，不给一句话用户不知道
+    // 这份包什么时候进了库——占位消失也得有个交代。
+    const archived = finished.filter((job) => !job.failed)
+    if (archived.length > 0) {
+      toast('检材已解析归档：' + archived.map((job) => job.name).join('、'), 'ok')
+    }
+    renderSide()
   }
 
   /** 有解析中的检材时才起轮询：解析结束后自动把新检材刷出来。 */
@@ -748,34 +819,7 @@
       tickPending()
       state.timerTick = (state.timerTick + 1) % 2
       if (state.timerTick !== 0) return
-      const before = state.pending.map((job) => job.id)
-      const { dropped } = await syncImports()
-      if (dropped) {
-        // 解析刚结束：重拉案件，让新检材从「解析中」落成正式条目。
-        // 绿色高亮给最新入库的那份（就是刚刚消失占位对应的新 task）。
-        let freshId = ''
-        let freshName = ''
-        try {
-          const payload = await api('cases', {}, { fresh: true })
-          const found = (payload.cases || []).find((item) => item.case.case_id === state.caseId)
-          const tasks = found && found.tasks ? found.tasks : []
-          if (tasks.length > 0) {
-            const newest = tasks.reduce((a, b) => (String(b.parsed_at || '') > String(a.parsed_at || '') ? b : a))
-            if (newest && newest.task_id) {
-              freshId = String(newest.task_id)
-              freshName = String(newest.archive_name || '')
-            }
-          }
-        } catch {
-          // 拿不到最新 id 就不发光，正常落位。
-        }
-        await refreshCase(freshId)
-        // 解析挪到后台之后，弹窗早在几分钟前就关了，不给一句话用户不知道
-        // 这份包什么时候进了库——占位消失也得有个交代。
-        toast('检材已解析归档' + (freshName ? '：' + freshName : ''), 'ok')
-        return
-      }
-      renderSide()
+      await pollImports()
       ensurePendingTimer()
     }), 1000)
   }
@@ -811,7 +855,7 @@
     }
     closePicker()
     // 先给一条本地占位：服务端登记要等请求送达，中间这段空窗用户会以为没提交。
-    state.pending = [{ id: 'local', name: picked.name, startedAt: Date.now() }]
+    state.pending = [{ id: 'local', name: picked.name, startedAt: Date.now(), addedAt: Date.now() }]
     renderSide()
     ensurePendingTimer()
     try {
@@ -820,7 +864,9 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       })
-      state.pending = []
+      // 只摘掉本条本地占位：同时还有浏览器上传在解析时，不能把它们一起清了。
+      state.pending = state.pending.filter((job) => job.id !== 'local')
+      await syncImports()
       await loadCase(state.caseId)
       state.selected = result.task && result.task.task_id ? result.task.task_id : state.selected
       const params = new URLSearchParams(location.search)
@@ -831,7 +877,7 @@
       ensurePendingTimer()
       toast('检材已归档：' + (result.task ? result.task.archive_name : picked.name), 'ok')
     } catch (error) {
-      state.pending = []
+      state.pending = state.pending.filter((job) => job.id !== 'local')
       await syncImports()
       renderSide()
       ensurePendingTimer()
@@ -1233,6 +1279,14 @@
       else if (qs('#caseModal').classList.contains('show')) closeEdit()
       else if (qs('#taskDeleteModal').classList.contains('show')) closeTaskDelete()
     })
+
+    // 后台标签页的定时器会被浏览器降频甚至暂停：回到前台立刻对齐一次，
+    // 别让用户看到几分钟前就结束的「解析中」。
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || state.pending.length === 0) return
+      state.timerTick = 1
+      guard(pollImports)()
+    })
   }
 
   /* ── 启动 ─────────────────────────────────────────────────────────────── */
@@ -1299,9 +1353,11 @@
     if (window.BcpRouter) window.BcpRouter.notifyReady()
     const pendingBefore = state.pending.length
     void syncImports().then(() => {
-      // 只有真的认领到新的解析中占位才值得重绘；dropped（解析刚结束）由
-      // ensurePendingTimer 的轮询链负责，这里不抢。
-      if (state.pending.length > pendingBefore) void renderAll()
+      // 只有真的认领到解析中占位才值得重绘。
+      if (state.pending.length !== pendingBefore) void renderAll()
+      // 认领到占位后必须把轮询接上：以前这里只重绘不轮询，页面刷新或切
+      // 换模块回来时占位会永远停在「解析中」，只能再手动刷一次。
+      ensurePendingTimer()
     }).catch(() => {})
   }
 

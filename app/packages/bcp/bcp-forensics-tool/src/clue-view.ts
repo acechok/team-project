@@ -16,7 +16,7 @@
  * in the same change.
  */
 
-import type { ClueRecord, ClueStatus } from '@deepseek-ai/dsh-bcp-data-service'
+import type { ClueRecord } from '@deepseek-ai/dsh-bcp-data-service'
 import { CLUE_STATUS } from './schema.ts'
 
 /**
@@ -37,7 +37,7 @@ export function toolClue(clue: ClueRecord): ClueRecord {
     record_ids: Array.isArray(clue.record_ids) ? clue.record_ids.map(String) : [],
     evidence_grade: typeof clue.evidence_grade === 'string' ? clue.evidence_grade : '',
     evidence_reliability: typeof clue.evidence_reliability === 'string' ? clue.evidence_reliability : '',
-    status: status as ClueStatus,
+    status: status,
     seq: Number(clue.seq) || 0,
     created_at: typeof clue.created_at === 'string' ? clue.created_at : '',
   }

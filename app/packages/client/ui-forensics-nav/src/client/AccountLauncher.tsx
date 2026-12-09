@@ -284,7 +284,7 @@ export function ChangePasswordDialog(props: { t: (key: ForensicsLocaleKey) => st
 
 const fieldStyle: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }
 const inputStyle: React.CSSProperties = {
-  height: 36, border: '1px solid var(--border-default,rgba(0,0,0,.16))', borderRadius: 8,
+  height: 36, boxSizing: 'border-box', border: '1px solid var(--border-default,rgba(0,0,0,.16))', borderRadius: 8,
   padding: '0 10px', fontSize: 14, outline: 'none', background: 'transparent', color: 'inherit',
 }
 const buttonStyle: React.CSSProperties = {

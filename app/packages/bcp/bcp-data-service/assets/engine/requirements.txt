@@ -1,0 +1,23 @@
+# BCP engine runtime dependencies for the embedded bridge.
+#
+# The bridge only needs the analysis engine, not the bcp-analyzer web server, so
+# FastAPI/uvicorn/jinja2 are intentionally absent.
+#
+# Offline install (intranet, no index access):
+#   python -m pip install -r requirements.txt --no-index --find-links <wheelhouse>
+#
+# Build the wheelhouse on a machine with network access and the same Python
+# minor version and OS/arch as the deployment host:
+#   python -m pip download -r requirements.txt -d <wheelhouse>
+
+# ---------- required ----------
+pydantic==2.13.4
+aiohttp==3.11.0
+py7zr==1.1.3
+
+# ---------- optional ----------
+# Vector retrieval (knowledge base + record similarity). Both degrade gracefully
+# to literal / rules-based retrieval when missing or when no embedding endpoint
+# is configured, so they may be omitted for a minimal install.
+sqlite-vec==0.1.9
+numpy==2.5.3

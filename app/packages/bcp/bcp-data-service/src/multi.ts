@@ -64,7 +64,7 @@ export function mergeQueryPages(
   let scannedRows = 0
   for (const item of items) {
     total += Number(item.result.total) || 0
-    perPackageTruncated = perPackageTruncated || item.result.truncated === true
+    perPackageTruncated = perPackageTruncated ||  item.result.truncated
     scannedRows += item.result.rows?.length ?? 0
     for (const column of item.result.columns ?? []) {
       if (!columns.has(column.key)) columns.set(column.key, column.chn)
@@ -107,7 +107,7 @@ export function mergeStats(
 ): EvidenceStatsResult {
   const [primary] = items
   const buckets = new Map<string, EvidenceStatsBucket>()
-  const modules = new Map<string, { module_code: string, label: string, rows: number }>()
+  const modules = new Map<string, { module_code: string; label: string; rows: number }>()
   let total = 0
   let scanned = 0
   for (const item of items) {
@@ -174,7 +174,7 @@ export function groupByArchive(
   recordIds: readonly string[],
   taskIds: readonly string[],
   archiveNames: ReadonlyMap<string, string>,
-): Array<{ taskId: string, recordIds: string[] }> {
+): Array<{ taskId: string; recordIds: string[] }> {
   const primary = taskIds[0]
   const groups = new Map<string, string[]>()
   for (const id of recordIds) {

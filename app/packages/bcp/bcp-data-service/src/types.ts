@@ -145,6 +145,14 @@ export interface ModuleSummary {
   label: string
   /** Module family: chat, basic, ecommerce, browser, other. */
   family: string
+  /**
+   * Catalog domain (P0 tree): comm/location/payment/media/web/device/other,
+   * or `app` when the module belongs to an application section. Optional so
+   * older bridges (which only populate `family`) keep type-checking.
+   */
+  domain?: string
+  /** Catalog app section: chat/social/posts; empty for plain domains. */
+  type?: string
   record_count: number
   /** Deleted records inside this module, when the store tracks them. */
   deleted_count?: number
@@ -279,7 +287,7 @@ export interface EvidenceQueryResult {
   total: number
   returned: number
   offset: number
-  columns: Array<{ key: string, chn: string }>
+  columns: Array<{ key: string; chn: string }>
   rows: EvidenceQueryRow[]
   /** True when more rows match than this page returned. */
   truncated: boolean
@@ -341,9 +349,9 @@ export interface EvidenceStatsResult {
   /** `total / scanned`, 0..1. */
   coverage: number
   buckets: EvidenceStatsBucket[]
-  modules?: Array<{ module_code: string, label: string, rows: number }>
+  modules?: Array<{ module_code: string; label: string; rows: number }>
   /** Implausible timestamps among live rows; present only when grouping by module. */
-  time_quality?: { empty: number, too_old: number, future: number }
+  time_quality?: { empty: number; too_old: number; future: number }
 }
 
 /**
@@ -522,6 +530,8 @@ export interface ChatTimeline {
   /** Record id to scroll to and highlight (time-jump anchor). */
   anchor_id: string
   messages: ChatMessage[]
+  /** [文件]/[转账类] 按需计数；仅请求带 media_counts=1 时返回。 */
+  media_counts?: { file: number; transfer: number }
 }
 
 /**
@@ -570,6 +580,16 @@ export interface ChatTimelineRequest {
   jump_id?: string
   /** Occurrence timestamp of the jump target, when the id is not enough. */
   jump_ts?: number
+  /**
+   * 媒体 Tab 类型过滤（P1 聊天三栏）：`image`|`voice`|`video`|`file`|`transfer`。
+   * 非空时仅返回该类型消息，`total` 同步变为过滤后条数。
+   */
+  media?: string
+  /**
+   * 附带 [文件]/[转账类] 按需计数（一次扫描两个 COUNT）。
+   * 图片/语音/视频计数走 chat_conversations 物化列，前端不重复请求。
+   */
+  media_counts?: boolean
 }
 
 /**
@@ -814,10 +834,10 @@ export interface PriorWorkMedia {
 
 export interface PriorWork {
   scope: string[]
-  totals: { all: number, A: number, B: number, C: number, D: number, folded: number }
+  totals: { all: number; A: number; B: number; C: number; D: number; folded: number }
   clusters: PriorCluster[]
   chains: PriorChain[]
-  modules: { total: number, covered: number, blank: string[] }
+  modules: { total: number; covered: number; blank: string[] }
   /** 可选：桥接统计失败时不挡态势卡，因此不是必填。 */
   media?: PriorWorkMedia
   /** 聊天覆盖：会话视图能打开的条数 vs 挂不到会话的条数。宽 schema，统计失败时是 {}。 */
@@ -900,7 +920,7 @@ export interface SavedClue {
    * records span packages is filed once in each owner, so every copy stays
    * anchored to records that exist in its own task and can be reopened there.
    */
-  filed?: Array<{ task_id: string, clue_id: number, record_refs: RecordRef[] }>
+  filed?: Array<{ task_id: string; clue_id: number; record_refs: RecordRef[] }>
   /** 引用三道闸的软警告（如所引记录时间跨度>48h）；无警告时缺省。 */
   warnings?: string[]
 }
@@ -920,7 +940,7 @@ export interface CluePrecheck {
   type_normalized: string
   type_changed: boolean
   /** {raw, kind, value} for the when field. */
-  when_normalized: { raw: string, kind: string, value: string }
+  when_normalized: { raw: string; kind: string; value: string }
   cluster_key?: string
   quality_flags?: string[]
   resolved_record_ids: string[]
@@ -1022,7 +1042,7 @@ export interface BuildChainRequest {
   locations?: string[]
   actions?: string[]
   stages?: ChainStageInput[]
-  time_range?: { start?: string, end?: string }
+  time_range?: { start?: string; end?: string }
 }
 
 /** A built chain plus the clues and records it rests on. */
@@ -1130,7 +1150,7 @@ export interface CorroborateRequest {
 export type CorroborateFamily = {
   present: boolean
   hits: number
-  samples: { record_id: string, module_code: string, time: string, excerpt: string }[]
+  samples: { record_id: string; module_code: string; time: string; excerpt: string }[]
   matched_keywords: string[]
 }
 
@@ -1181,7 +1201,7 @@ export interface MoneyFlowResult {
   total_in: number
   total_out: number
   /** Top counterparties by summed amount (owner side only). */
-  top_counterparties: { name: string, amount: number }[]
+  top_counterparties: { name: string; amount: number }[]
   rows: MoneyFlowRow[]
   truncated: boolean
   /** Engine notes about modules whose text is encoded (needs manual调证). */
@@ -1321,7 +1341,7 @@ export interface PivotGroup {
   /** Rows skipped for being non-numeric (sum only). */
   skipped_non_numeric?: number
   /** Top slices of the second dimension (column_by), count desc. */
-  split?: { key: string, count: number }[]
+  split?: { key: string; count: number }[]
 }
 
 /** Pivot result: one module grouped by a dimension, optionally split by a second. */
@@ -1368,7 +1388,7 @@ export interface AnomalyDetectResult {
   numeric_rows: number
   total_rows?: number
   portrait?: AnomalyPortrait
-  threshold?: { low?: number, high?: number }
+  threshold?: { low?: number; high?: number }
   outliers: AnomalyOutlier[]
   outlier_total?: number
   truncated?: boolean
@@ -1398,7 +1418,7 @@ export interface TimeSeriesResult {
   point_count: number
   truncated: boolean
   /** Linear-slope direction hint; omitted when the series is too flat/short to claim one. */
-  trend?: { direction: 'up' | 'down', slope_per_bucket: number, note: string }
+  trend?: { direction: 'up' | 'down'; slope_per_bucket: number; note: string }
   note: string
 }
 
@@ -1518,11 +1538,11 @@ export interface EntityLinkResult {
   norm: string
   total: number
   /** module_code → hits with sample record ids. */
-  modules: Record<string, { col: string, count: number, record_ids: string[] }>
+  modules: Record<string, { col: string; count: number; record_ids: string[] }>
   /** Present with `across_tasks`: the same identifier in other packages. */
   across_tasks?: {
     task_count: number
-    tasks: Record<string, { count: number, modules: string[] }>
+    tasks: Record<string, { count: number; modules: string[] }>
   }
 }
 
@@ -1542,7 +1562,7 @@ export interface EventWindowRequest {
 export interface EventWindowChannel {
   channel: string
   count: number
-  rows: { time: string, rid: string, text: string, keyword_hits: string[] }[]
+  rows: { time: string; rid: string; text: string; keyword_hits: string[] }[]
 }
 
 export interface EventWindowResult {
@@ -1552,7 +1572,7 @@ export interface EventWindowResult {
   total_rows: number
   channel_count: number
   /** Entities seen in ≥2 channels — the strongest corroboration. */
-  cross_entities: { value: string, type: string, channels: string[], count: number, display: string }[]
+  cross_entities: { value: string; type: string; channels: string[]; count: number; display: string }[]
   /** True when only one data source has rows (no cross-source corroboration). */
   single_source: boolean
 }
@@ -1561,10 +1581,10 @@ export interface EventWindowResult {
 export interface NetworkMiningResult {
   task_id: string
   signals?: {
-    deleted: { label: string, module_code: string, count: number }[]
-    late_night: { label: string, late_count: number, total: number, ratio: number }[]
-    day_burst: { date: string, count: number }[]
-    top_contacts: { label: string, count: number }[]
+    deleted: { label: string; module_code: string; count: number }[]
+    late_night: { label: string; late_count: number; total: number; ratio: number }[]
+    day_burst: { date: string; count: number }[]
+    top_contacts: { label: string; count: number }[]
   }
   /** Markdown: gang circles + late-night contacts, as the report section renders. */
   social_mining_markdown: string
@@ -1588,7 +1608,7 @@ export interface GraphNode {
   /** Edge count, so the canvas can size cards without recomputing. */
   degree: number
   /** A few clue references (task + id) behind this subject, for the drill-down. */
-  clue_refs: { task: string, id: number }[]
+  clue_refs: { task: string; id: number }[]
   cross_task?: boolean
 }
 
@@ -1616,10 +1636,10 @@ export interface GraphResult {
   tasks: string[]
   nodes: GraphNode[]
   edges: GraphEdge[]
-  same_name_hints: { label: string, tasks: string[] }[]
+  same_name_hints: { label: string; tasks: string[] }[]
   merged_anchors: number
   /** Edge count per relation facet, for the filter chips. */
-  kinds: { key: string, edges: number }[]
+  kinds: { key: string; edges: number }[]
 }
 
 /** One clue pulled back by (task, id) — the graph's node drill-down. */
@@ -1699,7 +1719,7 @@ export interface ReportEventItem {
   structured: boolean
   narrative: string
   tasks: string[]
-  refs: { task: string, id: number }[]
+  refs: { task: string; id: number }[]
 }
 
 /** One day on the timeline, with its strongest events. */
@@ -1747,10 +1767,10 @@ export interface ReportResult {
     events: number
     chains: number
     cross_task_subjects: number
-    grades: { key: string, count: number }[]
-    suspicion: { key: string, count: number }[]
-    status: { key: string, count: number }[]
-    types: { key: string, count: number }[]
+    grades: { key: string; count: number }[]
+    suspicion: { key: string; count: number }[]
+    status: { key: string; count: number }[]
+    types: { key: string; count: number }[]
     time_from: string
     time_to: string
   }
@@ -1880,7 +1900,7 @@ export interface MediaLookResult {
 
 /** Operations the Host service sends to the engine bridge. */
 export type BridgeRequest =
-  | { id: number, op: 'ping' }
+  | { id: number; op: 'ping' }
   | { id: number; op: 'prepareTask'; request: PrepareRequest; runTag?: string }
   /**
    * P0-5b: ask a running import to stop at its next file boundary. Sent
@@ -1893,23 +1913,23 @@ export type BridgeRequest =
    * that arrives too late answers `cancelled: false` and changes nothing.
    */
   | { id: number; op: 'prepareCancel'; runTag?: string; taskId?: string }
-  | { id: number, op: 'priorWork', taskId: string }
-  | { id: number, op: 'modules', taskId: string }
-  | { id: number, op: 'search', request: SearchRequest }
+  | { id: number; op: 'priorWork'; taskId: string }
+  | { id: number; op: 'modules'; taskId: string }
+  | { id: number; op: 'search'; request: SearchRequest }
   | { id: number; op: 'browse'; taskId: string; module_code: string; cursor?: string; limit?: number; offset?: number; query?: string; orphan?: string }
-  | { id: number, op: 'locate', taskId: string, record_id: string }
-  | { id: number, op: 'queryRecords', taskId: string, spec: EvidenceQuerySpec }
-  | { id: number, op: 'recordStats', taskId: string, spec: EvidenceStatsSpec }
-  | { id: number, op: 'pivot', taskId: string, spec: PivotSpec }
-  | { id: number, op: 'anomalyDetect', taskId: string, spec: AnomalyDetectSpec }
-  | { id: number, op: 'timeSeries', taskId: string, spec: TimeSeriesSpec }
-  | { id: number, op: 'readDocument', path: string }
-  | { id: number, op: 'timeline', taskId: string, spec: TimelineSpec }
-  | { id: number, op: 'runCode', taskId: string, code: string }
-  | { id: number, op: 'listTasks' }
-  | { id: number, op: 'chatPlatforms', taskId: string }
-  | { id: number, op: 'chatIndex', taskId: string }
-  | { id: number, op: 'chatAccounts', taskId: string, app_code: string }
+  | { id: number; op: 'locate'; taskId: string; record_id: string }
+  | { id: number; op: 'queryRecords'; taskId: string; spec: EvidenceQuerySpec }
+  | { id: number; op: 'recordStats'; taskId: string; spec: EvidenceStatsSpec }
+  | { id: number; op: 'pivot'; taskId: string; spec: PivotSpec }
+  | { id: number; op: 'anomalyDetect'; taskId: string; spec: AnomalyDetectSpec }
+  | { id: number; op: 'timeSeries'; taskId: string; spec: TimeSeriesSpec }
+  | { id: number; op: 'readDocument'; path: string }
+  | { id: number; op: 'timeline'; taskId: string; spec: TimelineSpec }
+  | { id: number; op: 'runCode'; taskId: string; code: string }
+  | { id: number; op: 'listTasks' }
+  | { id: number; op: 'chatPlatforms'; taskId: string }
+  | { id: number; op: 'chatIndex'; taskId: string }
+  | { id: number; op: 'chatAccounts'; taskId: string; app_code: string }
   | {
     id: number
     op: 'chatConversations'
@@ -1931,9 +1951,13 @@ export type BridgeRequest =
     offset?: number
     jump_id?: string
     jump_ts?: number
+    /** 媒体 Tab 类型过滤（P1）：image|voice|video|file|transfer。 */
+    media?: string
+    /** 附带 [文件]/[转账类] 按需计数。 */
+    media_counts?: boolean
   }
-  | { id: number, op: 'chatLocate', taskId: string, record_id: string }
-  | { id: number, op: 'mediaMaterialize', taskId: string, rel: string }
+  | { id: number; op: 'chatLocate'; taskId: string; record_id: string }
+  | { id: number; op: 'mediaMaterialize'; taskId: string; rel: string }
   | {
     id: number
     op: 'mediaTranscribe'
@@ -1950,10 +1974,10 @@ export type BridgeRequest =
     /** `video` = batch video deep analysis (audio transcript + sampled frames). */
     kinds?: string
   }
-  | { id: number, op: 'mediaDescribeState', taskId: string }
-  | { id: number, op: 'mediaCoverage', taskId: string }
-  | { id: number, op: 'chatSummary', taskId: string, appCode: string, moduleCode: string,
-      peer: string, owner: string, refresh: boolean }
+  | { id: number; op: 'mediaDescribeState'; taskId: string }
+  | { id: number; op: 'mediaCoverage'; taskId: string }
+  | { id: number, op: 'chatSummary', taskId: string, appCode: string, moduleCode: string
+    peer: string, owner: string, refresh: boolean }
   | {
     id: number
     op: 'mediaLook'
@@ -1991,27 +2015,27 @@ export type BridgeRequest =
     limit?: number
     offset?: number
   }
-  | { id: number, op: 'saveClue', taskId: string, request: ClueDraft }
+  | { id: number; op: 'saveClue'; taskId: string; request: ClueDraft }
   | {
     id: number
     op: 'updateClue'
     taskId: string
-    request: { clue_id: number, changes: Record<string, string>, reason: string }
+    request: { clue_id: number; changes: Record<string, string>; reason: string }
   }
   | {
     id: number
     op: 'retireClue'
     taskId: string
-    request: { clue_id: number, reason: string, action?: 'retire' | 'restore', superseded_by?: number }
+    request: { clue_id: number; reason: string; action?: 'retire' | 'restore'; superseded_by?: number }
   }
-  | { id: number, op: 'updateClueStatus', taskId: string, clue_id: number, status: ClueStatus }
+  | { id: number; op: 'updateClueStatus'; taskId: string; clue_id: number; status: ClueStatus }
   | {
     id: number
     op: 'buildChain'
     taskId: string
     request: Omit<BuildChainRequest, 'taskId'>
   }
-  | { id: number, op: 'queryChains', taskId: string, q?: string, limit?: number, offset?: number, full?: boolean }
+  | { id: number; op: 'queryChains'; taskId: string; q?: string; limit?: number; offset?: number; full?: boolean }
   | {
     id: number
     op: 'exportReport'
@@ -2025,10 +2049,10 @@ export type BridgeRequest =
     reportId: string
     format: 'markdown' | 'json' | 'html'
   }
-  | { id: number, op: 'kbSearch', query: string, scope?: KbScope, limit?: number }
-  | { id: number, op: 'corroborate', taskId: string, keywords: string[],
-      since?: string, until?: string, limit?: number }
-  | { id: number, op: 'moneyFlow', taskId: string } & MoneyFlowFilter
+  | { id: number; op: 'kbSearch'; query: string; scope?: KbScope; limit?: number }
+  | { id: number, op: 'corroborate', taskId: string, keywords: string[]
+    since?: string, until?: string, limit?: number }
+  | { id: number; op: 'moneyFlow'; taskId: string } & MoneyFlowFilter
   | {
     id: number
     op: 'termMine'
@@ -2039,7 +2063,7 @@ export type BridgeRequest =
     min_docs?: number
     module_code?: string
   }
-  | { id: number, op: 'anomalyScan', taskId: string, time_start?: string, time_end?: string }
+  | { id: number; op: 'anomalyScan'; taskId: string; time_start?: string; time_end?: string }
   | {
     id: number
     op: 'groupSenders'
@@ -2051,15 +2075,15 @@ export type BridgeRequest =
     until?: string
     limit?: number
   }
-  | { id: number, op: 'entityLink', taskId: string, value: string, across_tasks?: boolean }
-  | { id: number, op: 'eventWindow', taskId: string, time: string,
-      pre_minutes?: number, post_minutes?: number, keywords?: string[] }
-  | { id: number, op: 'networkMining', taskId: string }
-  | { id: number, op: 'graph', taskIds: string[] }
-  | { id: number, op: 'cluesByIds', refs: { task: string, id: number }[] }
-  | { id: number, op: 'composeReport', taskIds: string[], min_grade?: '' | 'A' | 'AB' }
-  | { id: number, op: 'recordSummaries', taskId: string, record_ids: string[] }
-  | { id: number, op: 'deleteTask', taskId: string }
+  | { id: number; op: 'entityLink'; taskId: string; value: string; across_tasks?: boolean }
+  | { id: number, op: 'eventWindow', taskId: string, time: string
+    pre_minutes?: number, post_minutes?: number, keywords?: string[] }
+  | { id: number; op: 'networkMining'; taskId: string }
+  | { id: number; op: 'graph'; taskIds: string[] }
+  | { id: number; op: 'cluesByIds'; refs: { task: string; id: number }[] }
+  | { id: number; op: 'composeReport'; taskIds: string[]; min_grade?: '' | 'A' | 'AB' }
+  | { id: number; op: 'recordSummaries'; taskId: string; record_ids: string[] }
+  | { id: number; op: 'deleteTask'; taskId: string }
 
 /**
  * One outbound operation without the correlation id the client assigns.

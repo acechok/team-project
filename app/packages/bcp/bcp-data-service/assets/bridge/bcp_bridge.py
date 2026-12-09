@@ -146,35 +146,68 @@ def _discard_dir(path) -> None:
 # ============================================================
 # Read-model taxonomy
 # ============================================================
-# Coarse display family per GAB module code. The evidence center groups modules
-# by family; unknown codes fall back to `other`. Codes are the 6-digit suffix of
-# `WA_MFORENSICS_xxxxxx` (see engine.gab_dict.DATASET_DESC).
-_MODULE_FAMILY = {
-    # chat: App 聊天/私信
-    "020500": "chat", "020600": "chat", "030400": "chat",
-    # ecommerce: 支付/银行卡/红包
-    "070400": "ecommerce", "070600": "ecommerce",
-    "070700": "ecommerce", "070800": "ecommerce",
-    # browser: 浏览器历史/收藏/Cookie/搜索
-    "050200": "browser", "050300": "browser", "050400": "browser",
-    "050600": "browser", "011400": "browser",
-    # basic: 检材/设备/账号/通讯录/通话/短信/网络/定位
-    "010100": "basic", "010200": "basic", "010201": "basic", "010202": "basic",
-    "010300": "basic", "010400": "basic", "010500": "basic", "010600": "basic",
-    "010700": "basic", "010800": "basic", "010900": "basic", "011000": "basic",
-    "011100": "basic", "011200": "basic",
-    "020100": "basic", "020200": "basic", "020300": "basic", "020400": "basic",
-    "020700": "basic", "020800": "basic",
-    "030100": "basic", "030200": "basic", "030300": "basic", "030500": "basic",
-    "060100": "basic", "060200": "basic", "060300": "basic", "060400": "basic",
-    "060500": "basic", "070100": "basic", "070200": "basic", "070500": "basic",
-    "080100": "basic", "080200": "basic", "090100": "basic", "090200": "basic",
-    "090300": "basic", "090400": "basic", "090500": "basic", "090600": "basic",
-    "110100": "basic", "110300": "basic", "120100": "basic", "120200": "basic",
-    "160100": "basic", "160300": "basic", "019700": "basic", "019800": "basic",
-    "019900": "basic", "109999": "basic",
-    # 文档笔录（markitdown 提取，v5.6 组件 C）：私有码 990001
-    "990001": "documents",
+# 目录映射（P0 树重构，见《BCP 分类展示架构优化设计稿》§3.2/§4）：模块码 →
+# (domain, type, app_scoped)。domain 是 7 个数据域之一（comm/location/payment/
+# media/web/device/other），"app" 表示应用类型（挂应用节点下）；type 仅应用类
+# 有值（chat/social/posts/pay）；app_scoped 标记该码 V1 是否真按应用拆分——
+# 只有聊天三码成立（chatIndex 已实现），账号/动态/支付码虽属应用语义、
+# 检材级展示（§4 v1.1 收窄口径）。未识别码 → ("other", None, False)，前端
+# 原样进「其他」域记录表，字段不丢。显示名一律取 gab_dict.module_label。
+# Codes are the 6-digit suffix of `WA_MFORENSICS_xxxxxx` (see engine.gab_dict.DATASET_DESC).
+_MODULE_CATALOG = {
+    # 应用·聊天记录（V1 唯一真按应用拆分的类型）
+    "020500": ("app", "chat", True), "020600": ("app", "chat", True),
+    "030400": ("app", "chat", True),
+    # 应用·账号与关系（V1 检材级展示，不拆应用）
+    "020100": ("app", "social", True), "020200": ("app", "social", True),
+    "030100": ("app", "social", True), "030200": ("app", "social", True),
+    "020300": ("app", "social", True), "020400": ("app", "social", True),
+    # 应用·动态内容
+    "020700": ("app", "posts", True), "030300": ("app", "posts", True),
+    # 通讯：通讯录/通话/短信彩信
+    "010400": ("comm", None, False), "010500": ("comm", None, False),
+    "010600": ("comm", None, False), "010700": ("comm", None, False),
+    "010800": ("comm", None, False),
+    # 位置与出行：位置/出行/照片GPS
+    "060200": ("location", None, False), "060300": ("location", None, False),
+    "060500": ("location", None, False), "090400": ("location", None, False),
+    # 交易与支付：支付/银行卡/红包
+    "070400": ("payment", None, False), "070600": ("payment", None, False),
+    "070700": ("payment", None, False), "070800": ("payment", None, False),
+    # 媒体与文件：附件索引/关联文件/分享文件/哈希/文档笔录
+    "090200": ("media", None, False), "109999": ("media", None, False),
+    "110300": ("media", None, False), "090600": ("media", None, False),
+    "990001": ("media", None, False),
+    # 上网痕迹：浏览器/Cookies/收藏夹/搜索关键词
+    "050200": ("web", None, False), "050300": ("web", None, False),
+    "050400": ("web", None, False), "050600": ("web", None, False),
+    "011400": ("web", None, False), "020800": ("web", None, False),
+    "030500": ("web", None, False), "060400": ("web", None, False),
+    "070200": ("web", None, False), "120200": ("web", None, False),
+    # 应用与设备：应用清单/安装使用/通知/网络/设备/SIM/厂商账号/日常/检材清单
+    "090300": ("device", None, False), "019700": ("device", None, False),
+    "019800": ("device", None, False), "019900": ("device", None, False),
+    "070500": ("device", None, False), "080100": ("device", None, False),
+    "080200": ("device", None, False), "080400": ("device", None, False),
+    "010100": ("device", None, False),
+    "010200": ("device", None, False), "010201": ("device", None, False),
+    "010202": ("device", None, False), "010300": ("device", None, False),
+    "160100": ("device", None, False), "160300": ("device", None, False),
+    "011000": ("device", None, False), "090100": ("device", None, False),
+    "090500": ("device", None, False), "050500": ("device", None, False),
+    "060100": ("device", None, False), "070100": ("device", None, False),
+    "110100": ("device", None, False), "120100": ("device", None, False),
+    "010900": ("device", None, False), "011100": ("device", None, False),
+    "011200": ("device", None, False),
+}
+
+# 旧五族视图（`?layout=legacy` 与 ModuleSummary.family 兼容字段继续可用）：
+# 由新目录反推，不再单独维护一张映射表。
+_LEGACY_FAMILY_OF_DOMAIN = {
+    "app": "chat",       # 聊天码沿用旧 chat 族；账号/动态码 V1 也走树的应用区
+    "payment": "ecommerce",
+    "web": "browser",
+    "media": "basic", "comm": "basic", "location": "basic", "device": "basic",
 }
 
 
@@ -195,9 +228,21 @@ def _task_db_path(task_id: str) -> Path:
     return Path(WORK_DIR) / f"task_{text}.db"
 
 
+def _catalog_of(module_code: str) -> tuple:
+    """目录归属 (domain, type, app_scoped)；未识别码进 other 域兜底。"""
+    return _MODULE_CATALOG.get(str(module_code or ""), ("other", None, False))
+
+
 def _family_of(module_code: str) -> str:
-    """Display family for a GAB module code."""
-    return _MODULE_FAMILY.get(str(module_code or ""), "other")
+    """Legacy display family for a GAB module code (derived from the catalog)."""
+    code = str(module_code or "")
+    if code == "990001":
+        return "documents"
+    domain, type_, _ = _catalog_of(code)
+    if domain == "app":
+        # 旧族口径：只有聊天码算 chat；账号/动态码 V1 检材级展示，落 basic。
+        return "chat" if type_ == "chat" else "basic"
+    return _LEGACY_FAMILY_OF_DOMAIN.get(domain, "other")
 
 
 # ============================================================
@@ -779,8 +824,8 @@ def _ingest_media(task_id: str, source_path: str) -> dict:
 # ============================================================
 # 文档笔录提取（markitdown）：检材 zip 里的 Word/PDF/PPT/Excel 转 Markdown 落库
 # ============================================================
-# 模块码：GAB 私有段自定义（gab_dict 未见 9900xx）。桥侧 _MODULE_FAMILY 把未知码
-# 归 "other"，模块树/数据页按现有渲染直接显示，无需前端特改。
+# 模块码：GAB 私有段自定义（gab_dict 未见 9900xx）。桥侧 _MODULE_CATALOG 把 990001
+# 归媒体与文件域，未知码归 "other" 兜底，模块树/数据页按现有渲染直接显示，无需前端特改。
 DOC_MODULE_CODE = "990001"
 # 单文档字节上限（默认 50MB，BCP_DOC_MAX_MB 可调）。超大 PDF 转换常伴内存峰值，
 # 护栏防止单个文件拖垮整包导入。
@@ -2162,6 +2207,10 @@ def _scan_modules(task_id: str) -> list:
             "module_code": code,
             "label": module_label(code),
             "family": _family_of(code),
+            # P0 目录树：数据域（comm/location/payment/media/web/device/other，
+            # "app"=应用类型）+ 应用类型（chat/social/posts/pay）。老宿主不读不报错。
+            "domain": _catalog_of(code)[0],
+            "type": _catalog_of(code)[1] or "",
             "record_count": int(counts.get(code, 0)),
             "deleted_count": int(deleted_counts.get(code, 0)),
             "conversation_count": int(conversation_counts.get(code, 0)),
@@ -4392,7 +4441,11 @@ def _chat_locate(task_id: str, record_id: str) -> dict:
 
 
 def _chat_timeline(task_id: str, request: dict) -> dict:
-    """One page of a conversation's messages, delegating to the engine's chat query."""
+    """One page of a conversation's messages, delegating to the engine's chat query.
+
+    media（P1 媒体 Tab）：image|voice|video|file|transfer，非空时按类型过滤，
+    total 同步变为过滤后条数。media_counts=1 时额外返回 {media_counts:{file,transfer}}
+    （一次扫描的两个按需 COUNT；图片/语音/视频计数前端取 chat_conversations 物化值）。"""
     from engine.storage import RecordStore
     if not _task_db_path(task_id).exists():
         raise _Err("task_not_found", f"task {task_id} has no parsed data")
@@ -4402,8 +4455,9 @@ def _chat_timeline(task_id: str, request: dict) -> dict:
     owner_account = request.get("owner_account") or ""
     if not app_code or not module_code or not peer_account:
         raise _Err("invalid_request", "app_code, module_code and peer_account are required")
+    media = str(request.get("media") or "").strip()
     with _open(task_id) as store:
-        return store.get_chat_messages(
+        payload = store.get_chat_messages(
             app_code,
             module_code=module_code,
             peer_account=peer_account,
@@ -4412,7 +4466,13 @@ def _chat_timeline(task_id: str, request: dict) -> dict:
             jump_id=request.get("jump_id") or "",
             jump_ts=request.get("jump_ts") or 0,
             owner_account=owner_account,
+            media=media,
         )
+        if request.get("media_counts"):
+            payload["media_counts"] = store.chat_media_counts(
+                app_code, module_code=module_code,
+                peer_account=peer_account, owner_account=owner_account)
+        return payload
 
 
 def _record_summaries(task_id: str, record_ids: list) -> dict:

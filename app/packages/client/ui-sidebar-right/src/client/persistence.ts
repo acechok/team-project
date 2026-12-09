@@ -71,7 +71,14 @@ export function readSidebarLayout(sessionId: string): SurfaceState | undefined {
     if (saved === undefined) return undefined
     const parsed = surface.parse(saved)
     validateReferences(parsed)
-    return { layout: parsed.layout as unknown as LayoutState, minted: parsed.minted, history: EMPTY_HISTORY }
+    // A snapshot may carry expanded over an empty dock (state saved before the
+    // settle rule guarded every intent path). Restoring it as-is expands the
+    // column onto nothing — a blank panel that keeps squeezing the centre — so
+    // restore such surfaces collapsed and let the settle rule seed the default
+    // page on the expansion that would otherwise show nothing.
+    const emptyDock = Object.keys(parsed.layout.tabs).length === 0
+    const layout = emptyDock && parsed.layout.expanded ? { ...parsed.layout, expanded: false } : parsed.layout
+    return { layout: layout as unknown as LayoutState, minted: parsed.minted, history: EMPTY_HISTORY }
   } catch (_invalidLayout) {
     clearSidebarLayout(sessionId)
     return undefined

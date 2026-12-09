@@ -278,38 +278,10 @@ const CANCEL_BUTTON: React.CSSProperties = {
   cursor: 'pointer',
 }
 
-const ROOT: React.CSSProperties = {
-  display: 'flex',
-  alignItems: 'stretch',
-  gap: 16,
-  height: '100%',
-  padding: '12px 16px',
-  boxSizing: 'border-box',
-  minWidth: 0,
-  // 与 centerCol 的裁剪保持一致：面板自身不产生第二根滚动条，
-  // 滚动全部交给中列会话与左右栏各自的 overflowY。
-  overflow: 'hidden',
-}
-
-const COLUMN: React.CSSProperties = {
-  flex: '0 0 auto',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: 8,
-  minWidth: 0,
-  overflowY: 'auto',
-}
-
-const CENTER: React.CSSProperties = {
-  flex: '1 1 auto',
-  // The native conversation needs room for its composer and tool rows; below
-  // this the three columns stop being readable side by side.
-  minWidth: 520,
-  display: 'flex',
-  flexDirection: 'column',
-  minHeight: 0,
-  position: 'relative',
-}
+// ROOT/COLUMN/CENTER 的尺寸与栏位布局不再用内联样式表达：三栏宽度是视口
+// 的函数（clamp 连续缩放 + 断点让步），只有样式表能写媒体查询。见 index.ts
+// 「analysis responsive layout」effect，元素经 data-fa-panel / data-fa-col
+// 作用域挂钩。
 
 const SECTION_TITLE: React.CSSProperties = {
   fontSize: 12,
@@ -632,10 +604,9 @@ export function ForensicsAnalysisPanel({
   }
 
   return (
-    <div style={ROOT} data-fa-panel="">
+    <div data-fa-panel="">
       <aside
         data-fa-col="left"
-        style={{ ...COLUMN, width: 240, borderRight: `1px solid ${HAIRLINE}`, paddingRight: 12 }}
       >
         {/* 本案对话：同案自由新建多条研判对话（原生 dsh 工作区形态）。每条
             对话上下文独立；检材绑定与线索库是案件级共享，不受影响。列表随
@@ -977,7 +948,7 @@ export function ForensicsAnalysisPanel({
         <ScopePanel scope={scope} busy={busy} onToggle={toggleScope} />
       </aside>
 
-      <main data-fa-col="center" style={CENTER}>
+      <main data-fa-col="center">
         {/* 中列就是宿主原生会话：空白会话自己渲染 hero（「探索未至之境」）
             和原生输入框，首条消息也由它发出去。插件不再盖草稿面板——那层会
             让中列同时出现两个输入框，也拿不到宿主的模型选择/附件/停止。
@@ -987,7 +958,6 @@ export function ForensicsAnalysisPanel({
 
       <aside
         data-fa-col="right"
-        style={{ ...COLUMN, width: 320, borderLeft: `1px solid ${HAIRLINE}`, paddingLeft: 12 }}
       >
         <div style={SECTION_TITLE}>研判轨迹</div>
         <EvidencePanel

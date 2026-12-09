@@ -41,13 +41,16 @@ const SESSION_KEY = 'bcp:agentSession:'
  * The evidence name goes in the first line so the conversation both reads and
  * titles itself by 检材.
  *
- * 分工：persona 管质量纪律与自主性基调，这份 seed 只管「目标 + 验收标准 +
- * 覆盖声明」三件事，绝不给操作序列（没有 第1步/然后/逐一 类流程词）。
+ * Expert guidance no longer rides in this message: the bound expert's 专项
+ * 路径 + 输出纪律 + 通用研判纪律 lives in the Host's system-prompt section
+ * (registered per session by bcp-forensics-tool), so switching experts sends
+ * no message and never re-seeds a conversation's history. This seed only names
+ * the task and the quality gates every filed clue must clear.
+ *
+ * 这份 seed 只管「目标 + 验收标准 + 覆盖声明」三件事，绝不给操作序列
+ * （没有 第1步/然后/逐一 类流程词）。
  * @param label - evidence archive name, when the caller knows it.
  * @param others - further package names in the same scope, for 串并案.
- * @param expert - bound expert, when the investigator chose one; its prompt
- *        is prepended as a 专项路径段. The universal acceptance standards below
- *        still apply — the expert adds direction, never replaces quality gates.
  * @returns the prompt text.
  */
 export interface ExpertSeed {
@@ -60,7 +63,6 @@ export interface ExpertSeed {
 export function analysisSeed(
   label?: string | undefined,
   others?: readonly string[],
-  expert?: ExpertSeed | undefined,
 ): string {
   const named = label === undefined || label.length === 0 ? '当前检材' : `检材「${label}」`
   const siblings = others === undefined ? [] : others.filter(name => name.length > 0 && name !== label)
@@ -87,13 +89,6 @@ export function analysisSeed(
       '范围是串并案：跨检材才能成立的线索单独成条并归并跨包关联（同一手机号/身份号/账号跨包出现），团伙/串并可加 bcp_network_mining 挖同伙圈。',
     )
   }
-  if (expert !== undefined) {
-    // The expert's prompt is a *direction* layer. It goes first (the model
-    // reads it as its stance), then the universal standards close the seed so
-    // 「七何/分级/互证/覆盖声明」 are never weakened by a narrow specialty.
-    const identity = `本次研判由「${expert.name}」专家主导${expert.profession === undefined || expert.profession.length === 0 ? '' : `（${expert.profession}）`}。以下专项路径与通用验收标准叠加生效，通用质量纪律不受影响。`
-    return [identity, '', expert.promptMd.trim(), '', '── 通用研判纪律（始终生效）──', ...lines].join('\n')
-  }
   return lines.join('\n')
 }
 
@@ -106,11 +101,26 @@ export function analysisSeed(
  * A session with no entry is the default 通用研判 — the exact pre-expert path,
  * so existing conversations are untouched.
  */
-const EXPERT_BINDING_KEY = 'bcp:agentSession:expert:'
+export const EXPERT_BINDING_KEY = 'bcp:agentSession:expert:'
 
 /** Expert id bound to one conversation, if any. */
 export function boundExpertOf(sessionId: SessionId | string): string | undefined {
   return recall(EXPERT_BINDING_KEY + sessionId)
+}
+
+const expertBindingListeners = new Set<() => void>()
+/**
+ * Subscribe to in-tab expert-binding changes. Writing localStorage from the
+ * same tab does not fire the `storage` event, so the composer chip relies on
+ * this bus to re-render right after a bind/unbind. Cross-tab changes still
+ * arrive via the native `storage` event. Unsubscribe with the returned disposer.
+ */
+export function subscribeExpertBinding(listener: () => void): () => void {
+  expertBindingListeners.add(listener)
+  return () => { expertBindingListeners.delete(listener) }
+}
+function emitExpertBindingChange(): void {
+  for (const listener of expertBindingListeners) listener()
 }
 
 /** Bind (or unbind, with an empty id) an expert to a conversation. */
@@ -118,9 +128,43 @@ export function bindExpertToSession(sessionId: SessionId | string, expertId: str
   const key = EXPERT_BINDING_KEY + sessionId
   if (expertId === undefined || expertId.length === 0) {
     try { localStorage.removeItem(key) } catch { /* private mode */ }
+    void syncExpertBindingToHost(sessionId, '')
+    emitExpertBindingChange()
     return
   }
   remember(key, expertId)
+  void syncExpertBindingToHost(sessionId, expertId)
+  emitExpertBindingChange()
+}
+
+/**
+ * Persist the session→expert binding to the Host. The system-prompt section
+ * registered by `bcp-forensics-tool` reads it on the next agent step, so a
+ * switch sends no message and keeps all transcript history. Same-origin POST
+ * with the seat cookie; the Host validates session ownership. Empty expertId
+ * unbinds. Best-effort — a failure leaves the client chip state intact and the
+ * binding is re-synced on the next session open. Never throws.
+ */
+async function syncExpertBindingToHost(sessionId: SessionId | string, expertId: string): Promise<void> {
+  try {
+    await fetch('/bcp/api/experts/bind', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, expertId }),
+    })
+  } catch {
+    // Offline / Host restart: localStorage keeps the binding;
+    // ensureExpertBindingSynced re-applies it on the next session open.
+  }
+}
+
+/**
+ * Re-apply the session's current client-side binding to the Host (idempotent).
+ * Await before sending the opening prompt so the first agent step already
+ * assembles the bound expert's guidance into its system prompt.
+ */
+export async function ensureExpertBindingSynced(sessionId: SessionId | string): Promise<void> {
+  await syncExpertBindingToHost(sessionId, boundExpertOf(sessionId) ?? '')
 }
 
 /** What the page asks the Host to open. */
@@ -1094,46 +1138,18 @@ export async function openAgentSession(ctx: Context, request: AgentOpenRequest):
   } catch {
     // Rename is cosmetic; the prompt/draft below still lands.
   }
+  // Make sure the Host has this session's expert binding before the first
+  // agent step assembles its system prompt (localhost POST, <50 ms).
+  await ensureExpertBindingSynced(sessionId)
   if (request.autoRun === true) {
-    await promptConversation(ctx, sessionId, analysisSeed(request.label, others, request.expert))
+    await promptConversation(ctx, sessionId, analysisSeed(request.label, others))
   }
   return true
 }
 
-/**
- * Bind an expert to an **empty** conversation and send its opening seed.
- *
- * This is the「输入框＋ → 专家 → 选中」path for a fresh / blank thread: the
- * composer's expert is the user's own pick, so binding here is direct (no new
- * conversation). A session that already has turns is intentionally refused —
- * the caller must create a new conversation instead, which is the「存量对话
- * 不重注入」rule. The caller decides emptiness from the session summary and
- * only calls this when blank.
- * @param ctx - browser plugin context.
- * @param sessionId - the conversation to bind (must be blank).
- * @param expert - the chosen expert, already resolved from the catalogue.
- * @param labels - archive names of the current scope, for the seed subject.
- * @returns whether the seed was sent.
- */
-export async function bindExpertAndStart(
-  ctx: Context,
-  sessionId: SessionId,
-  expert: ExpertSeed,
-  labels: readonly string[],
-): Promise<boolean> {
-  bindExpertToSession(sessionId, expert.id)
-  const subject = labels[0] === undefined ? '当前检材' : `检材「${labels[0]}」`
-  const others = labels.slice(1).filter(name => name.length > 0)
-  await promptConversation(ctx, sessionId, analysisSeed(subject, others, expert))
-  // Rename is cosmetic; a refusal here must not undo the binding.
-  try {
-    await ctx.sessions.using(sessionId, { source: 'forensicsAgent' }, async (reference) => {
-      await reference.ready
-      await reference.binding.session.rename(`AI 分析 · 专家「${expert.name}」`)
-    })
-  } catch { /* rename is best effort */ }
-  return true
-}
+// Expert binding is now silent and in-place: bindExpertToSession() writes
+// localStorage and syncs the Host's system-prompt section. Switching sends no
+// opening message and creates no new conversation, so the transcript is kept.
 
 /**
  * Queue one text prompt into a conversation, best effort.
@@ -1183,19 +1199,16 @@ export async function notifyScopeChange(
  * @param ctx - browser plugin context.
  * @param sessionId - the analysis conversation.
  * @param labels - archive names of the current scope, primary first.
- * @param expert - the expert bound to this conversation, when one was chosen;
- *        the UI resolves it from `boundExpertOf(sessionId)` against the expert
- *        catalogue. Absent = the unchanged 通用研判 seed.
  */
 export async function startConversationRun(
   ctx: Context,
   sessionId: SessionId,
   labels: readonly string[],
-  expert?: ExpertSeed | undefined,
 ): Promise<void> {
   const subject = labels[0] === undefined ? '当前检材' : `检材「${labels[0]}」`
   const others = labels.slice(1).filter(name => name.length > 0)
-  await promptConversation(ctx, sessionId, analysisSeed(subject, others, expert))
+  // Expert guidance is system-prompt resident; this only (re)kicks the sweep.
+  await promptConversation(ctx, sessionId, analysisSeed(subject, others))
 }
 
 /**
