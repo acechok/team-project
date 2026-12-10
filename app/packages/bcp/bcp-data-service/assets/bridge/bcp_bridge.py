@@ -5119,56 +5119,80 @@ def _validate_clue_citations(task_id: str, record_ids, evidence):
         raise _Err("invalid_request", f"at most {_MAX_EVIDENCE_REFS} record ids are accepted")
     marks = ",".join("?" * len(ids))
     conn = sqlite3.connect(str(_task_db_path(task_id)))
+    # 连接必须覆盖到闸2 的媒体语料查询（media_refs JOIN media_texts），
+    # 不能在记录查询后提前 close——closed connection 会抛 ProgrammingError。
     try:
         rows = conn.execute(
             f"SELECT id, col_values, occur_local FROM records WHERE id IN ({marks})",
             ids).fetchall()
+        # 闸1 存在性：复用旧会话记错的 id 是引错记录的第一大来源，报错必须给出路。
+        found_ids = {str(r[0]) for r in rows}
+        missing = [i for i in ids if i not in found_ids]
+        if missing:
+            raise _Err(
+                "record_not_found",
+                f"record id(s) not in this evidence task: {', '.join(missing[:5])}"
+                + (" ..." if len(missing) > 5 else "")
+                + " - do not reuse ids remembered from an earlier session; "
+                "re-run bcp_query to locate the real record_id(s) first")
+        # 闸2 引文逐字比对：evidence 是逐字引文，不是转述。两侧都去空白归一
+        # （\s 已覆盖全角空格 U+3000），排版差异放行、改写措辞拦下。
+        evidence_text = str(evidence or "")
+        if evidence_text.strip():
+            norm = re.sub(r"\s+", "", evidence_text)
+            haystack = "".join(
+                str(v) for row in rows
+                for v in _col_values_of(row[1]).values())
+            # 媒体识别/转写文本是 AI 洞察的合法 evidence 来源：证件号、人名这类
+            # 内容只存在于 media_texts，不在记录自身存储列里，只认 col_values 会
+            # 把「从图片读出的证据」整体堵死。所引记录携带的媒体（record_id →
+            # media_refs → media_texts），status='ok' 的识别文本并入逐字语料——
+            # 仍校验逐字，防幻觉不放松；识别文本里的 (?) 犹豫标记要求原样保留。
+            try:
+                media_marks = ",".join("?" * len(ids))
+                # 所引记录 → GAB 原生号（gab_record_map，media_refs.record_id
+                # 存的是源系统号不是 records.id）→ 媒体引用 → 识别文本。
+                # rel_key 两表写入口径不一致（refs 原始大小写 / texts 全小写），
+                # 必须 lower 归一后再连。三段任何一段缺失（老库无表）都降级原口径。
+                media_rows = conn.execute(
+                    f"SELECT DISTINCT t.text FROM records rec "
+                    f"JOIN gab_record_map g ON g.record_id = rec.id "
+                    f"JOIN media_refs r ON r.record_id = g.gab_id "
+                    f"JOIN media_texts t ON lower(t.rel_key) = lower(r.rel_key) "
+                    f"WHERE rec.id IN ({media_marks}) AND t.status = 'ok'",
+                    ids).fetchall()
+                haystack += "".join(str(m[0] or "") for m in media_rows)
+            except sqlite3.OperationalError:
+                pass  # 老库没有 gab_record_map/media_texts/media_refs：维持原口径
+            if norm and norm not in re.sub(r"\s+", "", haystack):
+                raise _Err(
+                    "invalid_request",
+                    f"evidence is not a verbatim quote of the cited record(s): "
+                    f"\"{evidence_text.strip()[:40]}\"... - evidence must be copied "
+                    "verbatim from the bcp_query output of the cited record_id(s) "
+                    "(recognized media text counts if the cited record carries that "
+                    "media), or cite the record that actually contains it; put paraphrases "
+                    "in what/rationale instead of evidence")
+        # 闸3 时间跨度（软警告）：一条线索混入相隔数天的两批记录，多半是两个事件。
+        times = []
+        for row in rows:
+            text = str(row[2] or "").strip()
+            try:
+                times.append(time.strptime(text[:19], "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                try:
+                    times.append(time.strptime(text[:16], "%Y-%m-%d %H:%M"))
+                except ValueError:
+                    continue
+        if len(times) >= 2:
+            stamps = [time.mktime(t) for t in times]
+            span_hours = (max(stamps) - min(stamps)) / 3600.0
+            if span_hours > 48:
+                return (f"cited records span about {span_hours:.0f} hours - confirm "
+                        "you are not mixing two distinct events into one clue")
+        return None
     finally:
         conn.close()
-    # 闸1 存在性：复用旧会话记错的 id 是引错记录的第一大来源，报错必须给出路。
-    found_ids = {str(r[0]) for r in rows}
-    missing = [i for i in ids if i not in found_ids]
-    if missing:
-        raise _Err(
-            "record_not_found",
-            f"record id(s) not in this evidence task: {', '.join(missing[:5])}"
-            + (" ..." if len(missing) > 5 else "")
-            + " - do not reuse ids remembered from an earlier session; "
-            "re-run bcp_query to locate the real record_id(s) first")
-    # 闸2 引文逐字比对：evidence 是逐字引文，不是转述。两侧都去空白归一
-    # （\s 已覆盖全角空格 U+3000），排版差异放行、改写措辞拦下。
-    evidence_text = str(evidence or "")
-    if evidence_text.strip():
-        norm = re.sub(r"\s+", "", evidence_text)
-        haystack = "".join(
-            str(v) for row in rows
-            for v in _col_values_of(row[1]).values())
-        if norm and norm not in re.sub(r"\s+", "", haystack):
-            raise _Err(
-                "invalid_request",
-                f"evidence is not a verbatim quote of the cited record(s): "
-                f"\"{evidence_text.strip()[:40]}\"... - evidence must be copied "
-                "verbatim from the bcp_query output of the cited record_id(s), "
-                "or cite the record that actually contains it; put paraphrases "
-                "in what/rationale instead of evidence")
-    # 闸3 时间跨度（软警告）：一条线索混入相隔数天的两批记录，多半是两个事件。
-    times = []
-    for row in rows:
-        text = str(row[2] or "").strip()
-        try:
-            times.append(time.strptime(text[:19], "%Y-%m-%d %H:%M:%S"))
-        except ValueError:
-            try:
-                times.append(time.strptime(text[:16], "%Y-%m-%d %H:%M"))
-            except ValueError:
-                continue
-    if len(times) >= 2:
-        stamps = [time.mktime(t) for t in times]
-        span_hours = (max(stamps) - min(stamps)) / 3600.0
-        if span_hours > 48:
-            return (f"cited records span about {span_hours:.0f} hours - confirm "
-                    "you are not mixing two distinct events into one clue")
-    return None
 
 
 def _col_values_of(raw_json) -> dict:
