@@ -121,6 +121,8 @@ const PAGE_ASSETS: ReadonlyMap<string, string> = new Map([
   ['app.js', 'text/javascript; charset=utf-8'],
   ['auth.js', 'text/javascript; charset=utf-8'],
   ['login.html', 'text/html; charset=utf-8'],
+  ['logo.png', 'image/png'],
+  ['logo-color.png', 'image/png'],
   ['router.js', 'text/javascript; charset=utf-8'],
   ['rail.css', 'text/css; charset=utf-8'],
   ['rail.js', 'text/javascript; charset=utf-8'],
