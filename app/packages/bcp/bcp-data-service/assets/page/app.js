@@ -368,9 +368,10 @@ function renderApp() {
   $('#app').innerHTML =
     '<div class="left-panel" id="leftPanel">'
     + '<div class="lp-header">'
-    + '<div class="lp-brand">' + ICONS.logo
-    + '<div><div class="lp-title">电子数据分析系统</div>'
-    + '<div class="lp-sub">证据数据中心</div></div></div>'
+    + '<div class="lp-brand">'
+    + '<span class="lp-mark"><img src="/bcp/logo.png" alt="" aria-hidden="true" draggable="false"></span>'
+    + '<div><div class="lp-title">鉴微</div>'
+    + '<div class="lp-sub">鉴微知著 · 数证求真</div></div></div>'
     + '<div class="lp-task">'
     + '<select id="task-select"></select>'
     + '<button class="icon-btn" id="btnImport" type="button" title="导入检材">' + ICONS.plus + '</button>'

@@ -4106,7 +4106,7 @@
     if (jumpId.length > 0) {
       const opened = await openAtRecord(jumpId, pending.taskId || state.taskId)
       if (opened) {
-        document.title = '电子数据分析系统 · 数据浏览'
+        document.title = '鉴微 · 数据浏览'
         return
       }
     }
@@ -4158,7 +4158,7 @@
           ? Math.floor((Number(snap.offset) || 0) / PAGE_SIZE)
           : 0
         await selectModule(state.taskId, state.moduleCode, page)
-        document.title = '电子数据分析系统 · 数据浏览'
+        document.title = '鉴微 · 数据浏览'
         return
       } else {
         state.view = 'records'
@@ -4166,7 +4166,7 @@
         renderMain()
         syncUrl()
       }
-      document.title = '电子数据分析系统 · 数据浏览'
+      document.title = '鉴微 · 数据浏览'
       return
     }
     const list = state.modules[state.taskId] || []
@@ -4183,7 +4183,7 @@
       ? Math.floor((Number(snap.offset) || 0) / PAGE_SIZE)
       : 0
     await selectModule(state.taskId, wanted, page)
-    document.title = '电子数据分析系统 · 数据浏览'
+    document.title = '鉴微 · 数据浏览'
   }
 
   if (window.BcpRouter ? window.BcpRouter.parseRoute()?.view === 'data' : params.get('view') === 'data') {

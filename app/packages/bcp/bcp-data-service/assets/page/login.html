@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>bcp分析工具 · 登录</title>
+<title>鉴微 · 电子数据分析系统 · 登录</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
@@ -24,12 +24,14 @@
   }
   .badge {
     width: 56px; height: 56px; border-radius: 16px; margin: 0 auto 18px;
-    background: linear-gradient(135deg, #2563eb, #1d4ed8);
+    background: linear-gradient(135deg, #16324f, #0d2a55);
     display: flex; align-items: center; justify-content: center; color: #fff;
+    box-shadow: 0 6px 18px rgba(13, 42, 85, .25);
   }
-  .badge svg { width: 30px; height: 30px; }
-  h1 { font-size: 20px; text-align: center; letter-spacing: .5px; }
-  .sub { margin-top: 8px; font-size: 13px; color: #64748b; text-align: center; }
+  .badge img { width: 34px; height: 34px; filter: invert(1); }
+  h1 { font-size: 22px; text-align: center; letter-spacing: 6px; text-indent: 6px; }
+  .slogan { margin-top: 6px; font-size: 12.5px; letter-spacing: 3px; text-indent: 3px; color: #64748b; text-align: center; }
+  .sub { margin-top: 10px; font-size: 13px; color: #64748b; text-align: center; }
   form { display: flex; flex-direction: column; gap: 14px; margin-top: 24px; }
   label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #334155; }
   input {
@@ -61,13 +63,11 @@
   </div>
   <div class="card">
     <div class="badge">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.3 3.6-5.5 8-5.5s8 2.2 8 5.5"/>
-      </svg>
+      <img src="/bcp/logo.png" alt="" aria-hidden="true">
     </div>
-    <h1>电子数据分析系统</h1>
-    <p class="sub" id="subTitle">请使用分配的账号登录</p>
+    <h1>鉴微</h1>
+    <p class="slogan">鉴微知著 · 数证求真</p>
+    <p class="sub" id="subTitle">电子数据分析系统 · 请使用分配的账号登录</p>
 
     <form id="loginForm" autocomplete="off">
       <label>用户名
