@@ -195,8 +195,8 @@
     aside.innerHTML =
       '<div class="rr-head">'
       + '<a class="rr-brand" href="/bcp/cases" title="案件列表">'
-      + '<span class="rr-mark">' + ICON.mark + '</span>'
-      + '<span class="rr-brand-txt"><b>电子数据分析</b><i>证据数据中心</i></span>'
+      + '<span class="rr-mark"><img src="/bcp/logo.png" alt="" aria-hidden="true" draggable="false"></span>'
+      + '<span class="rr-brand-txt"><b>鉴微<i class="rr-ver" id="rrVerHead" title="系统版本"></i></b><i>鉴微知著 · 数证求真</i></span>'
       + '</a>'
       + '<button class="rr-collapse" id="rrCollapse" type="button"></button>'
       + '</div>'
@@ -270,7 +270,12 @@
       if (!response.ok) return
       const payload = await response.json()
       const v = payload && payload.version
-      if (v) qs('#rrVer').textContent = 'v' + v
+      if (v) {
+        // 品牌行右上角是主展示位；底部身份行保留一份（收起态可见）。
+        const head = qs('#rrVerHead')
+        if (head) head.textContent = 'v' + v
+        qs('#rrVer').textContent = 'v' + v
+      }
     } catch {
       // 网络失败不提示：版本号是辅助信息。
     }

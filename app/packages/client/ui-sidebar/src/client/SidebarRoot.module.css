@@ -268,7 +268,9 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 24px;
+  /* 鉴微品牌是两行（主名+标语），高度随内容；宿主不再锁 24px。 */
+  height: auto;
+  min-height: 24px;
   min-width: 0;
 }
 
@@ -284,10 +286,11 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  height: 24px;
+  /* 鉴微品牌两行内容随高度展开；行高交给内容自身控制。 */
+  height: auto;
   font-size: 18px;
   font-weight: 600;
-  line-height: 24px;
+  line-height: normal;
   letter-spacing: 0.04em;
 }
 

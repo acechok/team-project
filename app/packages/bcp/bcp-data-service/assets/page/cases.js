@@ -714,7 +714,7 @@
     await loadAll()
     syncUrl()
     render()
-    document.title = '电子数据分析系统 · 案件'
+    document.title = '鉴微 · 案件'
     // 数据首绘完成：宿主撤骨架的唯一信号（§4.3 bcp:ready）。
     if (window.BcpRouter) window.BcpRouter.notifyReady()
   }

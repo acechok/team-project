@@ -70,8 +70,15 @@ body.bcp-rail-on[data-rail='collapsed'] { --rr-w: 64px; }
   display: grid;
   place-items: center;
   color: #fff;
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
-  box-shadow: 0 2px 6px rgba(37, 99, 235, .28);
+  background: linear-gradient(135deg, #16324f, #0d2a55);
+  box-shadow: 0 2px 6px rgba(13, 42, 85, .28);
+}
+
+.rr-mark img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+  pointer-events: none;
 }
 
 .rr-brand-txt {
@@ -82,15 +89,34 @@ body.bcp-rail-on[data-rail='collapsed'] { --rr-w: 64px; }
 }
 
 .rr-brand-txt b {
-  font-size: 13.5px;
-  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: 3px;
   color: var(--rr-ink);
   white-space: nowrap;
 }
 
+/* 品牌行右上角版本徽标：小圆角胶囊，淡色不抢主名。 */
+.rr-brand-txt b .rr-ver {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1;
+  color: var(--rr-ink-3);
+  border: 1px solid var(--rr-line);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-variant-numeric: tabular-nums;
+}
+
 .rr-brand-txt i {
   font-style: normal;
-  font-size: 11px;
+  font-size: 10.5px;
+  letter-spacing: 1px;
   color: var(--rr-ink-3);
   white-space: nowrap;
 }
