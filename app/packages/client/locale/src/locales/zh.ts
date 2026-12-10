@@ -31,7 +31,7 @@ export const zh = {
   'collapse': '收起',
   'expand': '展开',
   'back': '返回',
-  'brand.localBuild': 'bcp分析工具',
+  'brand.localBuild': '鉴微 · 电子数据分析系统',
   'workspace.defaultName': '默认工作区',
   'unknown': '未知',
   'none': '无',
