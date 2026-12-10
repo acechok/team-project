@@ -65,7 +65,7 @@
     </div>
     <h1>鉴微</h1>
     <p class="slogan">电子数据分析系统</p>
-    <p class="sub" id="subTitle">电子数据分析系统 · 请使用分配的账号登录</p>
+    <p class="sub" id="subTitle"></p>
 
     <form id="loginForm" autocomplete="off">
       <label>用户名
@@ -170,7 +170,6 @@
   function setError(id, text) { document.getElementById(id).textContent = text || '' }
 
   function showLogin() {
-    document.getElementById('subTitle').textContent = '请使用分配的账号登录'
     document.getElementById('forceForm').classList.add('hidden')
     document.getElementById('loginForm').classList.remove('hidden')
     var user = document.getElementById('lpUser')
