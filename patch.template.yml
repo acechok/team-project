@@ -20,6 +20,18 @@
       LLM_API_URL: '@@LLM_API_URL@@'
       LLM_API_KEY: '@@LLM_API_KEY@@'
       LLM_MODEL: '@@LLM_MODEL@@'
+      # ── 画面识别（图片 / 视频抽帧）──────────────────────────────────────
+      # 视觉调用走同一套 OpenAI 兼容 /chat/completions，但模型必须显式指定：
+      # 多数文本模型不收 image_url，把图片发给 glm-4-flash 只会得到 400。
+      # 默认留空 = 画面识别不可用，界面会写明原因，视频仍做本地音轨转写。
+      # 启用方式（二选一）：
+      #   1) 管理页「模型管理」新增一条模型，用途选「视觉识别」，立即热生效；
+      #   2) 内网部署时把 BCP_VISION_MODEL 填为可用的视觉模型名
+      #      （如 Qwen-VL / glm-4v-plus / 自建 vLLM 的模型名），并按实际
+      #      端点/密钥改 BCP_VISION_API_URL / BCP_VISION_API_KEY。
+      BCP_VISION_API_URL: '@@LLM_API_URL@@'
+      BCP_VISION_API_KEY: '@@LLM_API_KEY@@'
+      BCP_VISION_MODEL: ''
       # 会话聊天路由的基础 URL（bcp 服务把它镜像进宿主 llm-pi-ai，
       # 模型配置页因此可以运行时增删会话模型而不被本补丁锁死）
       LLM_CHAT_BASE_URL: '@@LLM_CHAT_BASE_URL@@'
@@ -33,6 +45,16 @@
 # （llm-pi-ai 不再由本补丁声明：补丁条目会被宿主视为覆盖锁定、禁止运行时
 #  写入，模型配置页就无法增删会话模型。DeepSeek 基础路由由 bcp 服务从上面
 #  engineEnv 的 LLM_CHAT_* 值在启动时镜像写入，会话模型管理统一走配置页。）
+
+# 会话模型下拉只显示部署自己配置的模型：
+#   - config.cmd 的 LLM_MODEL（启动时镜像为「DeepSeek」路由）；
+#   - 模型配置页（管理页「模型管理」）里启用的会话模型档案。
+# 内置 DeepSeek 云端目录（DeepSeek-V4.1-Flash / V4-Pro）在内网网关上并不存在，
+# 在这里把它的建议目录清空（models 是 volatile 配置，空数组合法），下拉按
+# 「空分组不显示」规则自动隐藏该分组。引擎分析链路不读这份目录，不受影响。
+- id: llm-deepseek
+  config:
+    models: []
 
 # 固定入口 token：config.cmd 设置 BCP_LAUNCH_TOKEN 后，/connect?token= 的
 # 一次性令牌在重启之间保持不变（内网每日关机重启场景，收藏夹里的入口 URL
