@@ -1151,3 +1151,45 @@ export const RUN_CODE_OUTPUT_SCHEMA = {
       + 'aggregations the preset tools cannot express belong here',
   }, ERROR_SCHEMA],
 } as const
+
+/**
+ * Media kinds a recognized body can belong to. `file` covers an attachment whose
+ * extension is not a known media type (the body then came from a nested digest);
+ * it is rare but must stay representable — an unknown kind is not a bug to hide.
+ */
+export const MEDIA_KINDS = ['voice', 'image', 'video', 'file'] as const
+
+/** One identified media body that matched the keyword. */
+const MEDIA_MATCH_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    rel_key: { type: 'string', required: true, description: 'In-package media path (cite it as the source).' },
+    kind: { type: 'string', required: true, enum: MEDIA_KINDS, description: 'voice = 语音转写, image = 图片描述, video = 视频摘要, file = 扩展名无法归类的附件正文.' },
+    text: { type: 'string', required: true, description: 'The recognized text itself (capped at 800 chars).' },
+    score: { type: 'number', required: true, description: 'Keyword occurrences in this body; bigger = more on-topic.' },
+    lang: { type: 'string', description: 'Detected language when the engine reported one.' },
+    duration: { type: 'number', description: 'Audio/video duration in seconds when known.' },
+    task_id: { type: 'string', description: 'Package this match came from (only on 串并案 reads).' },
+  },
+} as const
+
+/** Result of `bcp_media_search`: identified media bodies matching a keyword. */
+export const MEDIA_SEARCH_OUTPUT_SCHEMA = {
+  oneOf: [{
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      query: { type: 'string', required: true },
+      total: { type: 'number', required: true, description: 'Matches before the limit.' },
+      matches: { type: 'array', required: true, items: MEDIA_MATCH_SCHEMA },
+      available: {
+        type: 'boolean',
+        required: true,
+        description: 'false = no media was ever identified in this package (nothing transcribed/described yet); '
+          + 'it does NOT mean the answer is "no".',
+      },
+      task_ids: { type: 'array', items: { type: 'string' } },
+    },
+  }, ERROR_SCHEMA],
+} as const

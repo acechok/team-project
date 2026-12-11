@@ -716,6 +716,103 @@ def refs_by_record(conn, record_ids: list[str]) -> dict[str, list[dict]]:
     return out
 
 
+# ── 媒体正文检索（E1）────────────────────────────────────────────────────────
+
+# 单次返回上限。media_texts 是千级小表，LIKE 全扫毫秒级，不建 FTS。
+MEDIA_SEARCH_LIMIT = 20
+MEDIA_SEARCH_MAX = 100
+MEDIA_SEARCH_KINDS = ("voice", "image", "video")
+
+# 正文截断长度：搜索命中要给模型「原话」，但一条三万字的产品说明会把
+# 上下文预算吃光；800 字足够判断这条是否相关，需要全文再按 rel_key 取。
+MEDIA_SEARCH_TEXT_CHARS = 800
+
+
+def kind_of_text(rel_key: str, engine: str = "") -> str:
+    """``media_texts`` 一行属于语音/图片/视频。
+
+    **表里没有 ``kind`` 列**（DDL 见 ``media_asr.ensure_schema``：只有 rel_key /
+    text / lang / duration / engine / status / detail），所以大类只能推：
+    先看引用键的扩展名（.wav/.jpg/.mp4 最可靠），扩展名认不出再看产出引擎
+    标识（``sense-voice*`` = 语音，``vision:*`` = 画面）。
+    @param rel_key - 归一化媒体引用键。
+    @param engine - 产出该正文的引擎标识（可空）。
+    @returns ``voice`` / ``image`` / ``video`` / ``file``。
+    """
+    kind = kind_by_ext(_ext(str(rel_key or "")))
+    if kind != "file":
+        return kind
+    eng = str(engine or "").lower()
+    if "voice" in eng:
+        return "voice"
+    if "vision" in eng:
+        return "image"
+    return "file"
+
+
+def search_texts(conn, query: str, kind: str = "", limit: int = MEDIA_SEARCH_LIMIT) -> dict:
+    """在已识别的媒体正文里做子串检索（E1：让语音转写/图片描述可被检索）。
+
+    背景：``media_texts`` 里的转写与描述此前只有会话 AI 摘要读得到，
+    ``agent_query.run_query`` 只搜 ``records.col_values``——模型用关键词永远
+    搜不到语音里说的话、图片里的文字，媒体解析的价值在检索环节整个丢掉。
+
+    **只搜 status='ok' 且有正文的行**：``empty``/``unsupported`` 是「识别过但
+    没内容」与「解码不了」，把它们当成素材会让模型把沉默当证据。
+    ``error`` 也不算——它还会被重试，正文不可信。
+
+    匹配用 ``LIKE`` 而非 FTS：全表千级行，全扫毫秒级；FTS 反而要维护索引与
+    分词（中文子串还得上 trigram），成本远大于收益。``score`` = 关键词出现
+    次数（长文本里命中越多越相关），只用于排序，不参与筛选。
+
+    @param conn - task 库连接（调用方负责持锁）。
+    @param query - 关键词；空白直接返回空结果。
+    @param kind - ``voice``/``image``/``video`` 之一，空 = 不过滤。
+    @param limit - 返回条数，默认 20，上限 100。
+    @returns ``{"query", "total", "matches": [{rel_key, kind, text, score}], "available"}``；
+        ``available=False`` 表示该检材没有 media_texts 表（老包/未识别过媒体）。
+    """
+    kw = str(query or "").strip()
+    want_kind = str(kind or "").strip().lower()
+    if want_kind not in MEDIA_SEARCH_KINDS:
+        want_kind = ""
+    lim = int(limit or MEDIA_SEARCH_LIMIT)
+    lim = max(1, min(lim, MEDIA_SEARCH_MAX))
+    out = {"query": kw, "total": 0, "matches": [], "available": True}
+    if not kw:
+        return out
+    try:
+        rows = conn.execute(
+            "SELECT rel_key, text, engine, lang, duration FROM media_texts "
+            "WHERE status='ok' AND length(text) > 0 AND lower(text) LIKE lower(?)",
+            (f"%{kw}%",)).fetchall()
+    except Exception as exc:  # noqa: BLE001 - 旧库没有转写表
+        logger.debug("媒体正文检索不可用（无 media_texts）: %s", exc)
+        out["available"] = False
+        return out
+    needle = kw.lower()
+    matches: list[dict] = []
+    for rel_key, text, engine, lang, duration in rows:
+        row_kind = kind_of_text(str(rel_key or ""), str(engine or ""))
+        if want_kind and row_kind != want_kind:
+            continue
+        body = str(text or "")
+        if not body.strip():
+            continue
+        matches.append({
+            "rel_key": str(rel_key or ""),
+            "kind": row_kind,
+            "text": body[:MEDIA_SEARCH_TEXT_CHARS],
+            "score": body.lower().count(needle),
+            "lang": str(lang or ""),
+            "duration": float(duration or 0),
+        })
+    matches.sort(key=lambda item: (-int(item["score"]), -len(item["text"])))
+    out["total"] = len(matches)
+    out["matches"] = matches[:lim]
+    return out
+
+
 # ── 懒加载：点播时解压单个媒体 ───────────────────────────────────────────────
 
 # 成员索引缓存：一次点播要遍历中央目录找成员，17.5GB 包的中央目录上万条，

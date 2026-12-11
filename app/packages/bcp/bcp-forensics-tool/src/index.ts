@@ -250,8 +250,10 @@ const RUN_CODE_DESCRIPTION =
   + '(1) records.col_values keys are COLUMN CODES (B040004, H040001...), never Chinese labels - '
   + 'parse the JSON and address by code; the code-to-label map lives in catalog[module]["fields"]; '
   + '(2) records.search_text covers chat bodies and message fields only, it does NOT include '
-  + 'recognized media text - to find records carrying a picture by its content, call bcp_media_search '
-  + "first and locate carrier rows with search_text LIKE '%' || <file stem> || '%' (e.g. 1781230945). "
+  + 'recognized media text - to find records carrying a picture by its content, search the '
+  + 'recognized-text corpus (recognized media text lives in its own corpus keyed by in-package '
+  + "media path) and then locate carrier rows with search_text LIKE '%' || <file stem> || '%' "
+  + '(e.g. 1781230945). '
   + 'Assign the final answer to the variable `result` (JSON-'
   + 'serializable); print() output is capped at ~20k chars and the run at 20 s, so '
   + 'aggregate instead of materializing full tables. When several 检材 are selected '

@@ -4530,6 +4530,23 @@ class RecordStore:
             pass
         return out
 
+    def media_texts_search(self, query: str, kind: str = "", limit: int = 20) -> dict:
+        """检索已识别媒体正文（语音转写 / 图片描述 / 视频摘要）。
+
+        检索本身在 ``media_store.search_texts``（那里说明了「为什么用 LIKE 不建
+        FTS」与「只认 status=ok」）；这里只负责**持锁**——task 库只有一根连接
+        （``check_same_thread=False`` + ``_lock`` 串行化），旁路直接动 ``_conn``
+        会和查询线程撞车。
+
+        @param query - 关键词。
+        @param kind - voice/image/video；空 = 全部。
+        @param limit - 返回条数（默认 20，上限 100）。
+        @returns media_store.search_texts 的结果字典。
+        """
+        from engine import media_store
+        with self._lock:
+            return media_store.search_texts(self._conn, query, kind, limit)
+
     def _attach_media_files(self, msgs: list, talks: list) -> None:
         """给一页消息补媒体落盘信息（两批查询，不逐条查库）。
 

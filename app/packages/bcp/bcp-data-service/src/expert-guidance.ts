@@ -61,6 +61,23 @@ const KNOWLEDGE_ENTRY_CAP = 300
 const KNOWLEDGE_SECTION_CAP = 6_000
 
 /**
+ * 未展开条目的索引预算：条目标题 + 标签的一行式清单，总长不超过这个数。
+ *
+ * 为什么要有索引：UI 允许存 200 条，而 300 字/条 + 6000 字/段只能装下约 20 条
+ * ——剩下 90% 的条目对模型来说等于不存在。索引把它们压成「id｜标题｜标签」，
+ * 模型看到标题就知道有没有值得回查的内容，再用知识库全文检索接口取原文。
+ * 1200 字约能放下 30–40 条短标题，够覆盖到可见上限（200 条时仍在预算内截断，
+ * 截断后不再追加，避免索引自己变成第二篇长文）。
+ */
+const KNOWLEDGE_INDEX_CAP = 1_200
+
+/** 索引块收尾的指引句：不写这句，模型不知道索引里的 id 能用什么取全文。 */
+const KNOWLEDGE_INDEX_HINT = '── 未展开条目（只给索引，正文未进提示词）──\n'
+  + '下面每行是「id｜标题｜标签」。需要某条的原话/全文时，用专家知识库全文检索接口 '
+  + 'GET /bcp/api/experts/knowledge/search?expert=<专家id>&q=<关键词> 取（每条都是完整原文）；'
+  + '索引标题已足够判断相关性，不要凭标题臆测内容。'
+
+/**
  * What actually reached the model's system prompt.
  *
  * 知识库的两层上限（单条 300 字 / 整段 6000 字）是必要的——它们把提示词长度
@@ -72,7 +89,7 @@ const KNOWLEDGE_SECTION_CAP = 6_000
 export interface KnowledgeInjectionReport {
   /** 存的条目总数。 */
   total: number
-  /** 真正进入提示词的条数。 */
+  /** 真正进入提示词的条数（只算展开正文的，不含索引）。 */
   entries: number
   /** 真正进入提示词的字符数（含标题/标签，与按段预算同口径）。 */
   chars: number
@@ -80,6 +97,8 @@ export interface KnowledgeInjectionReport {
   truncated: string[]
   /** 进入了但正文被 300 字上限截短的条目 id。 */
   clipped: string[]
+  /** 只以「id｜标题｜标签」索引形式进入提示词的条数（正文未展开）。 */
+  indexed: number
   /** 该专家的整段预算（字符）与单条预算，便于 UI 显示「上限」原因。 */
   sectionCap: number
   entryCap: number
@@ -88,7 +107,7 @@ export interface KnowledgeInjectionReport {
 /** Render the distilled knowledge entries grouped by type (empty when none). */
 function renderKnowledgeBase(entries: KnowledgeEntry[] | undefined): { text: string, report: KnowledgeInjectionReport } {
   const empty: KnowledgeInjectionReport = {
-    total: entries?.length ?? 0, entries: 0, chars: 0, truncated: [], clipped: [],
+    total: entries?.length ?? 0, entries: 0, chars: 0, truncated: [], clipped: [], indexed: 0,
     sectionCap: KNOWLEDGE_SECTION_CAP, entryCap: KNOWLEDGE_ENTRY_CAP,
   }
   if (entries === undefined || entries.length === 0) return { text: '', report: empty }
@@ -128,11 +147,36 @@ function renderKnowledgeBase(entries: KnowledgeEntry[] | undefined): { text: str
     }
     if (omitted > 0) lines.push(`- （条目过多，其余 ${omitted} 条已省略）`)
   }
+  // 索引块：被整段预算挤掉的条目不再是「不存在」，而是一条可回查的目录行。
+  // 只给 id/标题/标签——正文留给 expert_kb_search 按需取，提示词长度不变。
+  let indexed = 0
+  if (truncated.length > 0) {
+    const idOf = new Map(entries.map((entry) => [entry.id, entry]))
+    const indexLines: string[] = [KNOWLEDGE_INDEX_HINT]
+    let indexBudget = KNOWLEDGE_INDEX_CAP
+    for (const id of truncated) {
+      const entry = idOf.get(id)
+      if (entry === undefined) continue
+      const tags = entry.tags.length > 0 ? entry.tags.join('、') : '无'
+      const line = `- ${entry.id}｜${entry.title}｜${tags}`
+      if (line.length > indexBudget) break
+      indexBudget -= line.length
+      indexLines.push(line)
+      indexed += 1
+    }
+    if (indexed > 0) {
+      lines.push('', ...indexLines)
+      if (indexed < truncated.length) {
+        lines.push(`- （索引也已满，另有 ${truncated.length - indexed} 条连索引都没进）`)
+      }
+    }
+  }
   return {
     text: lines.join('\n'),
     report: {
       total: entries.length, entries: injected, chars: injectedChars,
-      truncated, clipped, sectionCap: KNOWLEDGE_SECTION_CAP, entryCap: KNOWLEDGE_ENTRY_CAP,
+      truncated, clipped, indexed,
+      sectionCap: KNOWLEDGE_SECTION_CAP, entryCap: KNOWLEDGE_ENTRY_CAP,
     },
   }
 }

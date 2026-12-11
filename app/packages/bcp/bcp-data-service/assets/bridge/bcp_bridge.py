@@ -61,6 +61,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 # The vendored engine is package content: never drop `__pycache__` beside it.
 sys.dont_write_bytecode = True
@@ -1736,6 +1737,44 @@ def _media_describe(task_id: str, local: str, limit: int, kinds: str = "") -> di
 # 一次调用 = 一段会话的全文转录进 LLM。摘要模板六段：关系/资金/可疑点/
 # 关键人物与联系方式/聊天内容总结/建议。结果缓存进 task 库 kv_meta，key 里
 # 带消息总数——消息没变就秒回缓存，变了（新转写/新描述落库）自动失效。
+#
+# ── 大会话为什么必须分块（A，2026-12）──────────────────────────────────
+# 实测一份 10,030 条消息的会话，`chat_transcript` 只花 0.13–0.35 秒（24k
+# 字符预算，头 70%/尾 30%，给出 16,906 字符 / 430 行），时间**全在 LLM**：
+# 单次 16.9k 字符 + max_output=1600 的调用耗时 56.2 秒，而且日志显示它是
+# 「推理模型把 1600 的输出预算耗在思维链上（reasoning 4182 字符、正文 0），
+# 上调到 8192 再重放一次」——等于一次调用跑了两趟。再叠加 chat() 的
+# max_retries=2，最坏就是 3×56=168 秒，正好撞上宿主的 180 秒协议超时，
+# 前端只看到 502 `BCP engine did not answer chatSummary in time`。
+# 所以：把转录切小、小预算、并行跑、最后合并一次；并且**自己**卡 150 秒
+# 的软期限，一旦逼近就立刻降级成「头尾取样单调用」，绝不等宿主掐线。
+SUMMARY_CACHE_VERSION = "v3"          # 缓存前缀即策略版本，改算法必须改它
+# 块大小/块数由**网关限流**决定，不是由字符数决定。实测这个账号的端点
+# （open.bigmodel.cn/api/coding/paas/v4）在 ~1 分钟窗口里发到第 4 个请求就
+# 429 code=1302「请控制请求频率」，而 llm_client 内部的 429 退避会把一次调用
+# 拖到 60 秒以上，正好把摘要预算吃光。也就是说：
+#   块数 + 1（合并） 必须 ≤ 3  →  最多 2 块。
+# 另外单次调用耗时对输入长度几乎不敏感（5.6k 字符 54.9 秒 vs 16.9k 字符
+# 56.2 秒，时间被思维链固定开销吃掉），所以块开大一点是纯赚：12k 一块，
+# chat_transcript 的 24k 字符预算整段装进 2 块，不必块内截断。
+SUMMARY_CHUNK_CHARS = 12_000          # 单块转录上限（字符）
+SUMMARY_MAX_CHUNKS = 2                # 最多切几块（顺序跑，块数+1 ≤ 网关限流）
+# 分块/合并的输出预算为什么是 8192 而不是「小的 600」——实测（GLM-5.3-Flash）：
+#   6,000 字符的块 · max_tokens=600  → 119.1 秒（600 全烧在思维链上，
+#       日志「预算耗尽于思维链…提高到 8192 重放一次」= 同一块跑了 2 次 HTTP）
+#   6,000 字符的块 · max_tokens=8192 →  54.9 秒（一次通过，正文 269 字符）
+# 也就是说这个模型每次调用都有 1.5–3 千字符的思维链固定开销，**输出预算给
+# 太小反而更慢**。所谓「小预算」的本意是别让模型写长篇，8192 在实际行为上
+# 达到了这个目的（正文仍是 250–400 字符），同时省掉一次重放。
+SUMMARY_CHUNK_OUTPUT = 8_192          # 分块摘要的输出上限（token）
+SUMMARY_MERGE_OUTPUT = 8_192          # 合并摘要的输出上限（token）
+SUMMARY_DEADLINE_S = 150.0            # 软期限：到这里必须已经在降级或已完成
+SUMMARY_HARD_S = 170.0                # 硬上限：降级调用也不许越过这里
+SUMMARY_MIN_CALL_S = 20.0             # 剩余时间低于此值不再发新调用
+SUMMARY_CHUNK_CALL_S = 45.0           # 单块调用的时限（超过就认为这一块废了）
+SUMMARY_MERGE_RESERVE_S = 20.0        # 给合并调用预留的时间
+SUMMARY_DEGRADE_S = 75.0              # 降级（头尾取样单调用）最多等多久
+SUMMARY_SINGLE_TRY_S = 75.0           # 长转录先试「一次通读」的时限（读不完再分块）
 
 _SUMMARY_SYSTEM = (
     "你是一名公安电子数据取证分析助手。根据给出的聊天记录转录，写一份给调查员的会话摘要。"
@@ -1753,6 +1792,138 @@ _SUMMARY_SYSTEM = (
     "总长度不超过 400 字；只输出六段正文，不要开场白和结尾语。"
 )
 
+# 分块（map）阶段用的模板：只做「把这一段里的硬事实抠出来」，不做六段结构。
+# 刻意要求「照抄」并且**禁止分析**——实测（GLM-5.3-Flash）同一块 5.6k 字符：
+#   带「按关系/资金/可疑话术归类 + 提炼」的分析型提示词 → 32～120 秒，最坏一次
+#      思维链写了 16,149 字符、把 8192 的输出预算撑爆后又重放；
+#   只让「照抄事实」→ 19～34 秒，三次都没有重放、没有撑爆。
+# 分析留给合并那一步（它输入只有几百字符，实测 8.9 秒），分块阶段越笨越快。
+_SUMMARY_CHUNK_SYSTEM = (
+    "你是公安电子数据取证助手。下面是长聊天记录转录中的一段。只做一件事："
+    "把这一段里能直接照抄的事实逐条列出来——时间、金额、账号/手机号/微信号、"
+    "原话里的可疑词句、谁让谁做什么。每条一行、以「- 」开头，一行一条，"
+    "最多 12 条，总长不超过 300 字。不要分析、不要推断、不要写结论、不要分段标题。\n"
+    "转录格式：「[时间] 说话人: 正文」；「[语音·识别]/[图片·识别]」后面就是该消息的"
+    "实际内容，照抄即可；「[xx·未识别]」只是没解析，不写进要点。"
+)
+
+
+def _head_tail_text(text: str, budget: int) -> str:
+    """把超预算的文本压成「头 70% + 省略标记 + 尾 30%」。
+
+    与 ``chat_transcript`` 的取样比例一致：会话开头交代关系、结尾交代最新
+    进展，中段最可丢。省略标记必须在，否则模型会把拼接处当成连续对话。
+    """
+    body = str(text or "")
+    if budget <= 0:
+        return ""
+    if len(body) <= budget:
+        return body
+    keep_head = int(budget * 0.7)
+    keep_tail = max(0, budget - keep_head - len("\n……（中段省略）……\n"))
+    tail = body[-keep_tail:] if keep_tail > 0 else ""
+    return body[:keep_head] + "\n……（中段省略）……\n" + tail
+
+
+def _summary_chunks(text: str) -> tuple:
+    """按行把转录切成 ≤ ``SUMMARY_MAX_CHUNKS`` 块，每块 ≤ ``SUMMARY_CHUNK_CHARS``。
+
+    返回 ``(chunks, dropped)``：``chunks`` 为空表示不需要分块（单次调用即可）；
+    ``dropped=True`` 表示有块的内容被头尾取样压缩过（摘要因此不覆盖全文）。
+
+    为什么按行而不是按字符切：转录的每一行是「[时间] 说话人: 正文」，从行
+    中间切开会把一句话劈成两半，模型会各读半句、给出互相矛盾的结论。切完
+    再把块内行数均分，保证块与块之间时间上连续、不重叠、不漏行。
+    """
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return [], False
+    body = "\n".join(lines)
+    if len(body) <= SUMMARY_CHUNK_CHARS:
+        return [], False
+    count = min(SUMMARY_MAX_CHUNKS, max(2, -(-len(body) // SUMMARY_CHUNK_CHARS)))
+    per = -(-len(lines) // count)          # 向上取整，最后一块可能少几行
+    chunks: list[str] = []
+    dropped = False
+    for index in range(count):
+        segment = lines[index * per:(index + 1) * per]
+        if not segment:
+            continue
+        chunk = "\n".join(segment)
+        if len(chunk) > SUMMARY_CHUNK_CHARS:
+            chunk = _head_tail_text(chunk, SUMMARY_CHUNK_CHARS)
+            dropped = True
+        chunks.append(chunk)
+    return chunks, dropped
+
+
+async def _summary_chunk_call(llm_client, header: str, index: int, count: int,
+                              chunk: str, timeout: float) -> Optional[str]:
+    """跑一块（map）。失败/超时返回 None，由调用方决定降级。"""
+    user = (header + f"\n本段是第 {index}/{count} 段转录，只总结这一段。\n"
+            + "━━━ 转录片段 ━━━\n" + chunk)
+    try:
+        out = await asyncio.wait_for(
+            llm_client.chat(
+                [{"role": "system", "content": _SUMMARY_CHUNK_SYSTEM},
+                 {"role": "user", "content": user}],
+                max_retries=1, max_output=SUMMARY_CHUNK_OUTPUT),
+            timeout=max(1.0, timeout))
+    except asyncio.TimeoutError:
+        logger.warning("会话摘要分块超时 第%d/%d块 %.0fs", index, count, timeout)
+        return None
+    except Exception as exc:  # noqa: BLE001 - 单块失败只触发降级，不上抛
+        logger.warning("会话摘要分块失败 第%d/%d块: %s", index, count, exc)
+        return None
+    text = str(out or "").strip()
+    return text or None
+
+
+async def _summary_merge_call(llm_client, header: str, parts: list, total: int,
+                             timeout: float) -> Optional[str]:
+    """合并（reduce）：把各段要点合成六段摘要。失败返回 None。"""
+    body = "\n\n".join(f"【第{i + 1}段要点】\n{p}" for i, p in enumerate(parts))
+    user = (header + f"\n下面是同一段会话（共 {total} 条消息）按时间顺序切成 "
+            f"{len(parts)} 段后分别提炼的要点，请合并成一份给调查员的会话摘要。"
+            "只输出六段正文，不要复述分段结构。\n"
+            + "━━━ 分段要点 ━━━\n" + body)
+    try:
+        out = await asyncio.wait_for(
+            llm_client.chat(
+                [{"role": "system", "content": _SUMMARY_SYSTEM},
+                 {"role": "user", "content": user}],
+                max_retries=1, max_output=SUMMARY_MERGE_OUTPUT),
+            timeout=max(1.0, timeout))
+    except asyncio.TimeoutError:
+        logger.warning("会话摘要合并超时 %.0fs", timeout)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("会话摘要合并失败: %s", exc)
+        return None
+    text = str(out or "").strip()
+    return text or None
+
+
+async def _summary_single_call(llm_client, header: str, text: str, total: int,
+                              timeout: float) -> Optional[str]:
+    """单次通读（快路径 / 降级路径共用）：转录直接进 prompt。"""
+    user = (header + "━━━ 聊天记录转录 ━━━\n" + text)
+    try:
+        out = await asyncio.wait_for(
+            llm_client.chat(
+                [{"role": "system", "content": _SUMMARY_SYSTEM},
+                 {"role": "user", "content": user}],
+                max_retries=2, max_output=SUMMARY_MERGE_OUTPUT),
+            timeout=max(1.0, timeout))
+    except asyncio.TimeoutError:
+        logger.warning("会话摘要单次调用超时 %.0fs（消息 %d 条）", timeout, total)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("会话摘要单次调用失败: %s", exc)
+        return None
+    text_out = str(out or "").strip()
+    return text_out or None
+
 
 def _chat_summary_source(task_id: str, app_code: str, module_code: str,
                          peer_account: str, owner_account: str) -> dict:
@@ -1765,10 +1936,11 @@ def _chat_summary_source(task_id: str, app_code: str, module_code: str,
         media_asr.ensure_schema(store._conn)
         src = store.chat_transcript(app_code, module_code, peer_account, owner_account)
         total = int(src.get("total") or 0)
-        # v2：转录修复前生成的旧摘要（全被冒充成附件占位）按消息数缓存着
-        # 不会自动失效，换 key 前缀强制重出。
-        key = (f"chat_summary:v2:{app_code}:{module_code}:{peer_account}:"
-               f"{src.get('owner_account') or ''}")
+        # v3：分块 map-reduce 改了摘要的产出方式（同一份转录现在可能给出
+        # 「分段合并」而不是「一次通读」的结果），v2 的缓存会让人以为算法没换。
+        # 前缀即策略版本号——换策略必须换前缀，否则旧结论永远压在新逻辑上。
+        key = (f"chat_summary:{SUMMARY_CACHE_VERSION}:{app_code}:{module_code}:"
+               f"{peer_account}:{src.get('owner_account') or ''}")
         if total == 0 or not src.get("text"):
             return empty
         try:
@@ -1814,23 +1986,116 @@ async def _op_chat_summary(task_id: str, app_code: str, module_code: str,
         out["total"] = src["total"]
         return out
     started = time.time()
-    user = (f"平台会话（{module_code}）· 消息 {src['total']} 条"
-            + ("· 超长已截断" if src.get("truncated") else "")
-            + f"\n对方账号: {peer_account}\n"
-            + "━━━ 聊天记录转录 ━━━\n" + src["text"])
-    text = await llm_client.chat(
-        [{"role": "system", "content": _SUMMARY_SYSTEM},
-         {"role": "user", "content": user}],
-        max_retries=2, max_output=1600)
-    if not text:
+    deadline = started + SUMMARY_DEADLINE_S
+    header = (f"平台会话（{module_code}）· 消息 {src['total']} 条"
+              + ("· 超长已截断" if src.get("truncated") else "")
+              + f"\n对方账号: {peer_account}\n")
+    text = src["text"]
+    chunks, chunk_dropped = _summary_chunks(text)
+    # partial 的语义：**这份摘要没有覆盖全部转录**。三种来源都算——
+    # 转录本身被 chat_transcript 截断、分块时块内被头尾取样、以及降级。
+    partial = bool(src.get("truncated")) or chunk_dropped
+    used_chunks = 0
+    summary: Optional[str] = None
+    degraded = False
+
+    if not chunks:
+        # 短转录：直接一次通读。
+        left = deadline - time.time()
+        summary = await _summary_single_call(
+            llm_client, header, text, src["total"], min(left, SUMMARY_DEADLINE_S))
+    else:
+        # 长转录：**先试一次通读，读不完再分块**。这个顺序是实测出来的，不是
+        # 保守：
+        #   · 两份 16.9k 字符的转录（10,030 条私聊 / 1,903 条新闻推送），
+        #     单次通读分别是 52.8 秒 与 16.3 秒——内容简单的会话一次就读完了，
+        #     分块反而要 45–70 秒（多一次调用就多一份思维链开销）；
+        #   · 真正把 10,030 条打成 502 的不是「一次读不完」，而是 max_output
+        #     太小触发的「思维链耗尽预算 → 提高重放」再叠加 max_retries=2
+        #     的两次尝试（2 趟 × 2 次 = 4 个 HTTP 请求 / 180 秒）。
+        # 所以先给单次通读 SUMMARY_SINGLE_TRY_S 的时间：它回来就结束（快）；
+        # 没回来（模型在那条会话上想得特别久）才进入分块 map-reduce。
+        left = deadline - time.time()
+        summary = await _summary_single_call(
+            llm_client, header, text, src["total"],
+            min(left, SUMMARY_SINGLE_TRY_S))
+        if summary:
+            logger.info("会话摘要单次通读完成 task=%s 消息=%d", task_id, src["total"])
+        else:
+            # 分块（map）**顺序**跑，不并行。实测并行 3 块会撞上网关的账号级
+            # 限流（429 code=1302），其中一块被限流后拖到 120 秒才结束，把整波
+            # 拖死。顺序跑单块 19–34 秒，更稳。
+            # 每块单独卡 SUMMARY_CHUNK_CALL_S，并给合并预留 SUMMARY_MERGE_RESERVE_S：
+            # 任一块失败/超时/时间不够 → 立刻降级，不再往后试。
+            good: list = []
+            for index, chunk in enumerate(chunks):
+                room = deadline - time.time() - SUMMARY_MERGE_RESERVE_S
+                if room <= SUMMARY_MIN_CALL_S:
+                    logger.warning(
+                        "会话摘要时间不足，停在第 %d/%d 块 task=%s 消息=%d",
+                        index + 1, len(chunks), task_id, src["total"])
+                    break
+                part = await _summary_chunk_call(
+                    llm_client, header, index + 1, len(chunks), chunk,
+                    min(SUMMARY_CHUNK_CALL_S, room))
+                if not part:
+                    logger.warning(
+                        "会话摘要第 %d/%d 块失败，降级头尾取样 task=%s 消息=%d",
+                        index + 1, len(chunks), task_id, src["total"])
+                    degraded = True
+                    break
+                good.append(part)
+            if len(chunks) > 0 and len(good) == len(chunks):
+                # 合并超时也走降级——不能把「已经攒好的分段要点」当成摘要交付，
+                # 那不是六段格式，前端与调查员都会误读。
+                merge_left = deadline - time.time()
+                if merge_left > SUMMARY_MIN_CALL_S:
+                    summary = await _summary_merge_call(
+                        llm_client, header, good, src["total"], merge_left)
+                if summary:
+                    used_chunks = len(chunks)
+                else:
+                    degraded = True
+            else:
+                degraded = True
+        if summary is None and not degraded:
+            # 分块齐了但合并没成：同样是「拿不到六段摘要」，走降级。
+            degraded = True
+        if degraded and summary is None:
+            # 降级：头尾取样后单次调用。硬上限从 **started** 起算（SUMMARY_HARD_S
+            # 是秒数不是时间戳，减 time.time() 会得到负数，降级一次都发不出去）。
+            # 实测一次 12k 字符的单调用要 ~53 秒，所以给它最多 75 秒。
+            budget = min(started + SUMMARY_HARD_S - time.time(), SUMMARY_DEGRADE_S)
+            if budget >= 10.0:
+                sample = _head_tail_text(text, SUMMARY_CHUNK_CHARS)
+                logger.warning(
+                    "会话摘要降级为头尾取样单调用 task=%s 消息=%d 剩余 %.0fs",
+                    task_id, src["total"], budget)
+                summary = await _summary_single_call(
+                    llm_client, header, sample, src["total"], budget)
+            partial = True
+
+    if not summary:
         reason = str(getattr(llm_client, "last_error", "") or "").strip()
         detail = ("模型未返回内容（未配置研判模型或调用失败）"
                   if not reason else f"模型调用失败：{reason}")
+        if degraded:
+            detail = "会话过长，分段与降级调用都未在时限内返回：" + detail
         return {"error": "llm_failed",
                 "detail": detail,
+                "chunks": used_chunks,
+                "partial": True,
                 "peer": peer_account}
-    doc = {"summary": text.strip(), "model": str(getattr(llm_client, "model", "") or ""),
+    doc = {"summary": summary.strip(), "model": str(getattr(llm_client, "model", "") or ""),
            "msg_total": src["total"],
+           "chunks": used_chunks,
+           # 三段式口径，便于前端/运维一眼看出这份摘要怎么来的：
+           #   single      —— 一次通读（chunks=0）
+           #   map-reduce  —— 分块 + 合并（chunks=块数）
+           #   sample      —— 降级：头尾取样单调用
+           "mode": ("map-reduce" if used_chunks else
+                    ("sample" if degraded else "single")),
+           "partial": bool(partial or degraded),
            "elapsed_ms": int((time.time() - started) * 1000),
            "created_at": time.strftime("%Y-%m-%d %H:%M")}
     try:
@@ -2335,6 +2600,29 @@ def _search(task_id: str, query: str, module_code: str, limit: int) -> dict:
     return {"total": total, "hits": hits}
 
 
+def _op_media_search(request: dict) -> dict:
+    """检索已识别的媒体正文（语音转写 / 图片描述 / 视频摘要）。
+
+    这是 E 的检索通路：``records.col_values`` 里媒体消息只有包内路径，而真正
+    的内容在 ``media_texts``。模型对「语音里说了什么」「图里写了什么」的提问
+    必须走这条 op，用 ``bcp_query`` 的 keyword 扫永远扫不到。
+
+    @param request - ``{taskId, query, kind?, limit?}``。
+    @returns ``{"query", "total", "matches", "available"}``（见 media_store.search_texts）。
+    """
+    task_id = str(request.get("taskId") or "")
+    if not task_id:
+        raise _Err("invalid_request", "taskId is required")
+    if not _task_db_path(task_id).exists():
+        raise _Err("task_not_found", f"task {task_id} has no parsed data")
+    with _open(task_id) as store:
+        return store.media_texts_search(
+            request.get("query") or "",
+            str(request.get("kind") or ""),
+            int(request.get("limit") or 0) or 20,
+        )
+
+
 # ── 查询覆盖跟踪（建议2·收尾覆盖审计）──────────────────────────────────────
 # 会话研判对 42 个模块只显式查了 9 个（管家亦案实测），33 个盲区不进报告——
 # 报告的「数据概况」无法自证完整。这里按任务记录本次桥进程内查询过的模块码
@@ -2363,7 +2651,7 @@ def _query_coverage_of(task_id: str) -> set:
         return set(_QUERY_COVERAGE.get(str(task_id), set()))
 
 
-def _annotate_media_texts(task_id: str, result: dict) -> None:
+def _annotate_media_texts(task_id: str, result: dict, rows: Optional[list] = None) -> None:
     """把已识别的语音/图片/视频正文挂到查询命中行的 `values["媒体识别"]`。
 
     **为什么需要**：解析链把语音转成了文字（sense-voice）、图片转成了描述
@@ -2376,9 +2664,14 @@ def _annotate_media_texts(task_id: str, result: dict) -> None:
     **边界**：只读、只增字段、只对**已识别**（status=ok 且正文非空）的媒体
     生效；没有 media_texts 的库（老检材）直接返回，一次查询都不多做。异常
     一律吞掉并记日志——注解是增强，不能成为查询失败的新原因。
+
+    @param task_id - 检材 id。
+    @param result - 带 ``rows`` 的结果字典（``bcp_query`` 的形状）。
+    @param rows - 可选：行列表覆盖（``bcp_run_code`` 的行藏在 result 的 JSON
+        字符串里，调用方解析出来后用它传入，其余逻辑完全复用）。
     """
-    rows = result.get("rows")
-    if not rows:
+    target_rows = rows if rows is not None else result.get("rows")
+    if not target_rows:
         return
     try:
         from engine import media_store
@@ -2394,15 +2687,42 @@ def _annotate_media_texts(task_id: str, result: dict) -> None:
     if not labelled:
         return
     tag_of = {"voice": "语音", "image": "图片", "video": "视频"}
-    for row in rows:
-        values = row.get("values")
-        if not isinstance(values, dict):
-            continue
+
+    def _scan_values(values: dict, depth: int = 0) -> list:
+        """从一个 values dict 里收集「[语音·识别] 正文」形式的注解文本。
+
+        为什么需要递归：``run_code`` 的 ``rows(sql)`` 返回平铺字典，里面
+        ``col_values`` 是 **JSON 字符串**（不是 dict）——单条就有 500–2000
+        字符，会被下面的 512 上限跳过，注解于是「看起来接了、典型 SQL 却
+        永远不命中」（实测 b7841897 的 596 字符 col_values 正是如此）。所以
+        对超长字符串先试 ``json.loads``，解析成 dict 就递归扫它的内层值：
+        媒体路径藏在 JSON 串里也能被找到。内层同样受 512 上限与深度限制
+        （JSON 不套 JSON，深度 1 封顶），依旧只读——解析结果只用于扫描，
+        不写回任何字段。
+        """
         found: list[str] = []
         seen_body: set[str] = set()
         for value in list(values.values()):
             text = str(value or "").strip()
-            if not text or len(text) > 512 or media_store.is_remote(text):
+            if not text:
+                continue
+            if len(text) > 512:
+                if depth < 1 and text.startswith("{"):
+                    try:
+                        nested = json.loads(text)
+                    except Exception:  # noqa: BLE001 - 不是 JSON 就当普通超长值
+                        continue
+                    if isinstance(nested, dict):
+                        for item in _scan_values(nested, depth + 1):
+                            # 内层行拿到的已经是拼好的「[xx·识别] 正文」串，
+                            # 直接并入，正文级去重看「] 」后的正文部分。
+                            body_part = item.split("] ", 1)[-1]
+                            if body_part in seen_body:
+                                continue
+                            seen_body.add(body_part)
+                            found.append(item)
+                continue
+            if media_store.is_remote(text):
                 continue
             key = media_store.norm_key(text)
             if not key or "/" not in key:
@@ -2417,6 +2737,13 @@ def _annotate_media_texts(task_id: str, result: dict) -> None:
             seen_body.add(body)
             found.append("[" + tag_of.get(str(hit.get("kind") or ""), "媒体")
                          + "·识别] " + body)
+        return found
+
+    for row in target_rows:
+        values = row.get("values") if isinstance(row, dict) else None
+        if not isinstance(values, dict):
+            continue
+        found = _scan_values(values)
         if found:
             values["媒体识别"] = " ".join(found)[:1200]
 
@@ -4367,9 +4694,80 @@ def _op_run_code(request: dict) -> dict:
     if not isinstance(code, str) or not code.strip():
         raise _Err("invalid_request", "code must be a non-empty string")
     try:
-        return run_code(request.get("taskId") or "", code)
+        out = run_code(request.get("taskId") or "", code)
     except QueryError as exc:
         raise _Err(exc.code, exc.message)
+    _annotate_run_code(request.get("taskId") or "", out)
+    return out
+
+
+def _annotate_run_code(task_id: str, out: dict) -> None:
+    """给 ``bcp_run_code`` 的结果补媒体正文（与 ``bcp_query`` 同一口径）。
+
+    ``run_code`` 返回的是 ``{task_id, stdout, result, truncated}``，行数据以
+    **JSON 字符串**的形式放在 ``result`` 里（模型自己 ``rows(sql)`` 取出来的
+    结果赋给 ``result``），形状与 ``bcp_query`` 的 ``rows`` 不同：
+
+    * ``bcp_query`` 的行是 ``{"id", "module_code", "values": {...col_values}}``；
+    * ``run_code`` 里 ``rows(sql)`` 返回的是 ``[{列名: 值, ...}, ...]``——**平铺
+      字典**，没有 ``values`` 包裹。
+
+    所以这里做一层适配：平铺字典包成 ``{"values": <该字典>}`` 后复用
+    ``_annotate_media_texts``（它只认 ``row["values"]``）。包的是同一个对象引用，
+    于是注解直接落回原行，无需搬运字段。模型跑 SQL 时照样能「听见」语音、
+    「看见」图片。
+
+    边界：解析失败/被截断/没有行形状一律原样返回——注解是增强，不能让一次
+    成功的 SQL 因为注解变成失败。
+    """
+    if not task_id or not isinstance(out, dict):
+        return
+    raw = out.get("result")
+    if not isinstance(raw, str) or not raw.strip() or raw.startswith("null"):
+        return
+    if out.get("truncated") is True:
+        # 字符串已被截断，改它就等于交付半截 JSON，宁可注解缺席。
+        return
+    try:
+        value = json.loads(raw)
+    except Exception:  # noqa: BLE001 - 非 JSON 的 result（字符串/数字）无需注解
+        return
+    items: list = []
+    if isinstance(value, list):
+        items = [item for item in value if isinstance(item, dict)]
+    elif isinstance(value, dict):
+        inner = value.get("rows")
+        if isinstance(inner, list):
+            items = [item for item in inner if isinstance(item, dict)]
+    if not items:
+        return
+    # 两种行形状统一成「带 values 的行」；平铺行用自身当 values（引用同一对象，
+    # 注解写回去就是写进原行）。已经是 bcp_query 形状的直接用。
+    wrappers: list = []
+    for item in items:
+        if isinstance(item.get("values"), dict):
+            wrappers.append(item)
+        elif item.get("媒体识别"):
+            # 模型自己已经放了同名字段：不覆盖模型的输出。
+            continue
+        else:
+            wrappers.append({"values": item})
+    if not wrappers:
+        return
+    before = json.dumps(wrappers, ensure_ascii=False, default=str)
+    _annotate_media_texts(task_id, {"rows": wrappers}, rows=wrappers)
+    if json.dumps(wrappers, ensure_ascii=False, default=str) == before:
+        return
+    try:
+        keep = json.dumps(value, ensure_ascii=False, default=str)
+        from engine.agent_query import RUN_CODE_OUTPUT_CHARS
+        if len(keep) > RUN_CODE_OUTPUT_CHARS:
+            # 注解后超限：宁可丢掉注解也不交付被截断的 JSON。
+            logger.debug("run_code 注解后超输出上限，保留未注解结果 task=%s", task_id)
+            return
+        out["result"] = keep
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("run_code 媒体注解写回失败 task=%s: %s", task_id, exc)
 
 
 def _list_tasks() -> list:
@@ -8947,6 +9345,11 @@ async def _handle(req: dict) -> None:
                 _record_summaries, req.get("taskId"), req.get("record_ids") or [])
         elif op == "queryRecords":
             result = await asyncio.to_thread(_query_records, req)
+        elif op == "mediaSearch":
+            # E1：媒体正文（语音转写/图片描述/视频摘要）的检索通路。
+            # records.col_values 里媒体消息只有包内路径，bcp_query 的 keyword
+            # 永远扫不到正文，所以模型必须走这条 op。
+            result = await asyncio.to_thread(_op_media_search, req)
         elif op == "recordStats":
             result = await asyncio.to_thread(_record_stats, req)
         elif op == "pivot":

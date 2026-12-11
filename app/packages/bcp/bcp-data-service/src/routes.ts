@@ -453,6 +453,24 @@ function stringList(value: unknown): string[] {
   return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
 }
 
+/**
+ * 子串出现次数（不重叠，大小写由调用方先归一）。
+ *
+ * 只用来给知识库检索排序：命中在标题里的条目比只在正文深处命中的更相关。
+ * 用 indexOf 循环而不是正则，避免关键词里的 `.*`、`(` 之类把检索打成异常。
+ */
+function countOccurrences(haystack: string, needle: string): number {
+  if (needle.length === 0 || haystack.length === 0) return 0
+  let count = 0
+  let from = 0
+  for (;;) {
+    const at = haystack.indexOf(needle, from)
+    if (at < 0) return count
+    count += 1
+    from = at + needle.length
+  }
+}
+
 /** Numeric query parameter, undefined when absent or not a finite number. */
 function numberParam(params: URLSearchParams, key: string): number | undefined {
   const raw = params.get(key)
@@ -1662,21 +1680,35 @@ async function handleApi(
   // 任务列表里没有」的孤儿（超时导入的残骸，实测 335 MB，界面上无处可查）。
   // 走与其他读端点相同的登录闸；统计本身只读文件系统，不碰引擎。
   //
-  // D1（2026-12-09）：`/bcp/api/stats` 有**两种**语义，此前这里无条件先
-  // `return`，把下面 `case 'stats'` 的记录分布分支变成了永远走不到的死代码
-  // ——带 `groupBy=day` 的请求照样拿到磁盘快照，`payload.buckets` 不存在，
-  // browse.js 的「按天趋势 / 字段 Top10」于是静默空白（不报错、不重试）。
-  // 现在的判定：**只有「一个分布参数都不带」才是磁盘快照**（空间审计脚本
-  // 与导入前预检的既有调用方全部属于这一类），带了任一参数就落到下面的
-  // `case 'stats'` 走记录分布。判据写成显式函数，避免下次再靠「谁先 return」。
-  if (endpoint === 'stats') {
+  // ── 两个入口的分工（D 收尾，2026-12）────────────────────────────────
+  // `GET /bcp/api/stats`（老入口，双语义，靠参数分流）：
+  //   · **无任何参数** → 磁盘快照（workDir/freeBytes/tasks）。保留这个兼容
+  //     口径：空间审计脚本与导入预检是历史调用方，URL 变更会打断它们。
+  //   · **带 task/tasks/groupBy/column/module/q/since/until/top 之一**
+  //     → 记录分布（见 `case 'stats'` 与 `wantsRecordStats`）。
+  //   外部脚本若要**确定性地**拿磁盘快照，请改用下面的新别名——无参 stats
+  //   是「靠没有参数」达成语义，一旦有人误带参数就会拿到记录分布。
+  // `GET /bcp/api/diskStats`（新别名，单语义）：
+  //   · 无论带什么参数都只返回磁盘快照。语义与无参 stats **完全一致**
+  //     （同一个 `source.diskSnapshot()` 实现、同一个响应体），推荐所有
+  //     「磁盘探针」类调用方迁移过来；前端 browse.js 的数据页也已改用它。
+  // D1（2026-12-09）：无参 stats 此前无条件先 `return`，把 `case 'stats'`
+  // 的记录分布分支变成了永远走不到的死代码——带 `groupBy=day` 的请求照样
+  // 拿到磁盘快照，`payload.buckets` 不存在，「按天趋势 / 字段 Top10」于是
+  // 静默空白。现在的判定：只有「一个分布参数都不带」才是磁盘快照，带了任
+  // 一参数就落到 `case 'stats'` 走记录分布。判据写成显式函数，避免下次再
+  // 靠「谁先 return」。
+  if (endpoint === 'stats' || endpoint === 'diskStats') {
     if (req.method !== 'GET') {
       sendMethodNotAllowed(res, 'GET')
       return
     }
-    if (!wantsRecordStats(params)) {
+    const diskSnapshotOnly = endpoint === 'diskStats' || !wantsRecordStats(params)
+    if (diskSnapshotOnly) {
       if (source.diskSnapshot === undefined) {
-        sendJson(res, 501, { error: { code: 'invalid_request', message: '当前宿主不支持空间统计（stats）' } })
+        sendJson(res, 501, {
+          error: { code: 'invalid_request', message: '当前宿主不支持空间统计（stats）' },
+        })
         return
       }
       try {
@@ -1688,6 +1720,7 @@ async function handleApi(
       return
     }
     // 记录分布：不在这里处理，继续往下走到 `switch (endpoint) → case 'stats'`。
+    // （diskStats 永远到不了这里——它的 diskSnapshotOnly 恒为 true。）
   }
 
   // Import registry: what is being parsed right now. Reads nothing from disk —
@@ -3646,6 +3679,57 @@ async function handleExpertsApi(
       return
     }
     sendJson(res, 200, { versions: seats.experts.versions(id) })
+    return
+  }
+  // B：知识库「按需取原文」。系统提示词只装得下约 20 条（300 字/条、6000 字/段），
+  // 超出预算的条目现在以「id｜标题｜标签」索引进提示词，模型据此判断哪条值得
+  // 回查，再打这个接口拿全文。只做子串匹配（一个专家的条目上限 200 条，全表扫
+  // 是微秒级），不建索引、不分词——与 `mediaSearch` 的取舍同源。
+  if (tail === 'knowledge/search' && req.method === 'GET') {
+    const expertId = (params.get('expert') ?? '').trim()
+    if (expertId.length === 0) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 expert' } })
+      return
+    }
+    const expert = seats.experts.get(expertId)
+    if (expert === undefined) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '专家不存在' } })
+      return
+    }
+    const query = (params.get('q') ?? '').trim()
+    const rawLimit = Number(params.get('limit') ?? '')
+    // 至多 10 条全文：这个接口是给模型在推理中途调用的，回 200 条全文等于把
+    // 整个知识库一次性塞回上下文，反而把它重新变成「长文」。
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 10) : 10
+    const needle = query.toLowerCase()
+    const entries = expert.knowledge ?? []
+    const matched = needle.length === 0 ? [] : entries
+      .map((entry) => {
+        const title = entry.title.toLowerCase()
+        const content = entry.content.toLowerCase()
+        const tags = entry.tags.join(' ').toLowerCase()
+        const titleHits = countOccurrences(title, needle)
+        const tagHits = countOccurrences(tags, needle)
+        const bodyHits = countOccurrences(content, needle)
+        return { entry, score: titleHits * 3 + tagHits * 2 + bodyHits }
+      })
+      .filter(hit => hit.score > 0)
+      .sort((left, right) => right.score - left.score)
+      .map(hit => ({
+        id: hit.entry.id,
+        type: hit.entry.type,
+        title: hit.entry.title,
+        content: hit.entry.content,
+        tags: hit.entry.tags,
+        score: hit.score,
+      }))
+    sendJson(res, 200, {
+      expert: expert.id,
+      query,
+      limit,
+      total: matched.length,
+      entries: matched.slice(0, limit),
+    })
     return
   }
   if (tail === 'rollback' && req.method === 'POST') {
