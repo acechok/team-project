@@ -2044,6 +2044,7 @@ class RecordStore:
         orphan_accum: dict = {}
         # 本批入库触到的模块码（文件粒度收集）：收口时对这些模块重算 module_stats
         # 增量行。INSERT OR REPLACE 覆盖同 id 行的场景下纯增量 ±N 不可靠，重算最稳。
+        module_touched: set = set()
         # 行级分批缓冲：达 BATCH_SIZE 即落盘提交，控制单事务体量与内存峰值
         pending_rec = []
         pending_ent = []
