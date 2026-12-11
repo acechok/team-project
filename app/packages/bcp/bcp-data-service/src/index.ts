@@ -45,6 +45,7 @@ import type {
   ReadDocumentRequest, ReadDocumentResult, TimelineSpec, TimelineResult,
   RunCodeResult,
   MediaDescribeResult, MediaDescribeJob, MediaDescribeState, MediaLookResult, MediaTranscribeState, ChatSummary, ModuleSummary, PrepareRequest, PrepareResult, PriorWork, PriorWorkMedia, RecordDetail, RecordPage, RecordRef, ReportFile, SavedClue,
+  MediaSearchResult, MediaTextMatch,
   SearchRequest, SearchResult, ScopeTask, SessionScope, TaskSummary,
 } from './types.ts'
 
@@ -1901,6 +1902,70 @@ export class BcpDataService extends Service {
    * @param signal - cancels every in-flight read when the tool call is aborted.
    * @returns one merged page.
    */
+  /**
+   * Search the identified media bodies of one package (voice transcripts, picture
+   * descriptions, video digests).
+   *
+   * `queryRecords` only reads `records.col_values`, where a voice message is the
+   * in-package path (`WeChat/Message/1793536767.wav`) — the words inside it live
+   * in `media_texts` and were unreachable from any model-facing tool. This is
+   * the read that makes them searchable.
+   * @param taskId - the parsed evidence task.
+   * @param request - keyword plus optional kind filter and limit (default 20, max 100).
+   * @param signal - cancellation for the engine round trip.
+   * @returns matches with their recognized text, plus whether the package has any
+   *   identified media at all.
+   */
+  async mediaSearch(
+    taskId: string,
+    request: { query: string; kind?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<MediaSearchResult> {
+    const engine = await this.ensureEngine()
+    return await engine.request({ op: 'mediaSearch', taskId, ...request }, signal) as MediaSearchResult
+  }
+
+  /**
+   * Search media bodies across every package in scope (串并案).
+   *
+   * One package = one database, so the read fans out and the results merge with
+   * their `task_id` attached; the merged list is trimmed to `limit` while `total`
+   * stays the sum of the per-package totals.
+   * @param taskIds - packages this session reads.
+   * @param request - keyword plus optional kind filter and limit.
+   * @param signal - cancellation for the engine round trips.
+   * @returns merged matches, tagged with the package they came from.
+   */
+  async scopedMediaSearch(
+    taskIds: readonly string[],
+    request: { query: string; kind?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<MediaSearchResult> {
+    const ids = BcpDataService.splitScope(taskIds)
+    const [primary, ...rest] = ids
+    if (primary === undefined) {
+      throw new EngineError({ code: 'task_not_found', message: '未指定分析范围（检材）。' })
+    }
+    if (rest.length === 0) return await this.mediaSearch(primary, request, signal)
+    const limit = Math.max(1, Math.min(request.limit ?? 20, 100))
+    // Per-package ask equals the merged limit: a hit ranked outside its own
+    // package's top-N cannot be promoted by merging anyway.
+    const pages = await Promise.all(ids.map(async taskId => ({
+      taskId,
+      result: await this.mediaSearch(taskId, { ...request, limit }, signal),
+    })))
+    const matches: MediaTextMatch[] = []
+    let total = 0
+    let available = false
+    for (const page of pages) {
+      total += page.result.total
+      if (page.result.available) available = true
+      for (const match of page.result.matches) matches.push({ ...match, task_id: page.taskId })
+    }
+    matches.sort((a, b) => b.score - a.score)
+    return { query: request.query, total, matches: matches.slice(0, limit), available, task_ids: ids }
+  }
+
   async scopedQueryRecords(
     taskIds: readonly string[],
     spec: EvidenceQuerySpec,

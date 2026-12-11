@@ -293,6 +293,43 @@ export interface EvidenceQueryResult {
   truncated: boolean
 }
 
+/** Media kinds the identification queue produces text for. */
+export type MediaKind = 'voice' | 'image' | 'video' | 'file'
+
+/** One identified media body that matched a keyword. */
+export interface MediaTextMatch {
+  /** Normalized in-package reference key (the `media_texts` primary key). */
+  rel_key: string
+  /** Which kind of media this body came from (derived from the extension). */
+  kind: MediaKind
+  /** Recognized text: voice transcript, picture description, or video digest. */
+  text: string
+  /** Keyword occurrences inside the body; bigger = more on-topic. */
+  score: number
+  /** Detected language (`zh`/`en`/…) when the engine reported one. */
+  lang?: string
+  /** Audio/video duration in seconds, when known. */
+  duration?: number
+  /** Package this match came from (only on merged multi-package reads). */
+  task_id?: string
+}
+
+/** Result of a media-body search (E: 语音转写/图片描述可检索). */
+export interface MediaSearchResult {
+  /** The keyword that was searched. */
+  query: string
+  /** Matches before the limit; `matches` may be shorter. */
+  total: number
+  matches: MediaTextMatch[]
+  /**
+   * False when this package has no `media_texts` table at all — i.e. nothing was
+   * ever identified here, which is different from "identified but no hit".
+   */
+  available: boolean
+  /** Packages covered by a merged read. */
+  task_ids?: string[]
+}
+
 /** One evidence package inside a merged, multi-package read. */
 export interface EvidenceTaskSlice {
   task_id: string
@@ -1919,6 +1956,12 @@ export type BridgeRequest =
   | { id: number; op: 'browse'; taskId: string; module_code: string; cursor?: string; limit?: number; offset?: number; query?: string; orphan?: string }
   | { id: number; op: 'locate'; taskId: string; record_id: string }
   | { id: number; op: 'queryRecords'; taskId: string; spec: EvidenceQuerySpec }
+  /**
+   * E1: search recognized media bodies (voice transcripts / picture descriptions
+   * / video digests) in one package. `queryRecords` cannot do this: a media
+   * record only carries the in-package path in `col_values`.
+   */
+  | { id: number; op: 'mediaSearch'; taskId: string; query: string; kind?: string; limit?: number }
   | { id: number; op: 'recordStats'; taskId: string; spec: EvidenceStatsSpec }
   | { id: number; op: 'pivot'; taskId: string; spec: PivotSpec }
   | { id: number; op: 'anomalyDetect'; taskId: string; spec: AnomalyDetectSpec }
