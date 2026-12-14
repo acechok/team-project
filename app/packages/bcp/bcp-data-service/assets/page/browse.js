@@ -2684,7 +2684,6 @@
    * @returns 控制条 HTML；没有这类媒体时为空串。
    */
   function descBarHtml(kind, label, done, total) {
-    if (total <= 0) return ''
     const job = (state.desc && state.desc.job) || {}
     const sameKind = String(job.kind || '') === kind
     const running = sameKind && Boolean(job.running)
@@ -2692,9 +2691,14 @@
     const otherBusy = Boolean(job.running) && !sameKind
     const count = fmtNum(done) + '/' + fmtNum(total)
     const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0
-    if (!running && done >= total) {
+    // scanning 静默期（收集队列，total 还是 0）也要渲染：之前直接 return ''，
+    // 视频批在解压/扫描阶段（可达数十秒）界面上什么都没有，用户只觉得
+    // 「点了没反应」，还没有任何停止入口——「视频停止后图片用不了」的一环。
+    const scanning = running && total <= 0
+    if (!running && total > 0 && done >= total) {
       return '<div class="db-asr done">' + esc(label) + '已全部完成<em>' + esc(count) + '</em></div>'
     }
+    if (!running && total <= 0) return ''
     let text = '开始' + label
     let act = 'start'
     if (paused) {
@@ -2705,7 +2709,13 @@
       act = 'pause'
     }
     const detail = String(job.detail || '').slice(0, 40)
-    const note = paused ? '已暂停' : (running && detail.length > 0 ? detail : '')
+    const note = scanning ? '正在收集队列…' : (paused ? '已暂停' : (running && detail.length > 0 ? detail : ''))
+    // 停止按钮：running 时永远在（暂停中也可见）。之前只有开始/暂停/继续，
+    // cancel 动作前端根本没发过——「停止」这个用户动作在界面上不存在。
+    const stopBtn = running
+      ? '<button class="db-asr-btn" type="button" data-act="desc-ctl"'
+        + ' data-action="cancel" data-kind="' + kind + '" title="停止本批（已完成的保留，可再点开始从断点续跑）">停止</button>'
+      : ''
     return '<div class="db-asr' + (kind === 'video' ? ' vid' : '')
       + (running && !paused ? ' run' : '') + (paused ? ' paused' : '') + '">'
       + '<span class="lb">' + esc(label) + '</span>'
@@ -2715,6 +2725,7 @@
       + ' data-action="' + act + '" data-kind="' + kind + '"'
       + (otherBusy ? ' disabled' : '') + '>'
       + esc(otherBusy ? '稍后' : text) + '</button>'
+      + stopBtn
       + '</div>'
   }
 
@@ -2803,13 +2814,19 @@
           toast(why.length > 0 ? why : '识别任务没有启动（可能已经在跑）')
         } else {
           toast(kind === 'video'
-            ? '已开始分析视频，可随时暂停'
-            : '已开始画面识别，可随时暂停')
+            ? '已开始分析视频，可随时暂停或停止'
+            : '已开始画面识别，可随时暂停或停止')
         }
+      } else if (action === 'cancel') {
+        // 受理即翻 running（bridge 侧），但 worker 单条收尾最长还要几十秒。
+        // 明确告诉用户现状，别让他以为「点了没反应」。
+        toast('已停止：正在跑的那条会收尾，已完成的保留；可随时再点开始续跑')
       }
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error))
     }
+    // cancel 之后轮询可能已停（running 翻假），必须强制刷一次把停止后的
+    // 条刷出来——否则界面停在旧状态，又一次「点了没反应」。
     await refreshDesc(true)
   }
 

@@ -1517,9 +1517,19 @@ _DESC_JOBS: dict[str, dict] = {}
 _DESC_LOCK = threading.RLock()
 
 
-def _desc_patch(task_id: str, patch: dict) -> None:
+def _desc_patch(task_id: str, patch: dict, owner: str = "") -> None:
+    """把 patch 合入任务快照。
+
+    ``owner``（2026-12-14 竞态闸）：worker 线程启动时记下自己那一批的 kind。
+    cancel 受理会立刻翻 running=False 放行新批次；如果旧 worker 的收尾
+    patch 在「新批次已 start」之后才到，不带 owner 地盲写会把新批次的
+    running/statistics 全部覆盖（新批刚起步就被打成 done 的假象）。带
+    owner 后：job 的 kind 已不是自己这批 → 丢弃 patch，新批次不受污染。
+    """
     with _DESC_LOCK:
         job = _DESC_JOBS.setdefault(task_id, {})
+        if owner and job.get("kind") and str(job.get("kind")) != owner:
+            return
         job.update(patch)
         job["updated_at"] = _now()
         total = int(job.get("total") or 0)
@@ -1585,7 +1595,7 @@ def _desc_worker(task_id: str, kind: str, limit: int) -> None:
                 # 免得暂停→续跑后 phase 停留在旧值。
                 if patch["total"]:
                     patch["phase"] = "running"
-                _desc_patch(task_id, patch)
+                _desc_patch(task_id, patch, owner=kind)
 
             def _stop() -> bool:
                 with _DESC_LOCK:
@@ -1617,7 +1627,7 @@ def _desc_worker(task_id: str, kind: str, limit: int) -> None:
                 "elapsed_ms": stat.get("elapsed_ms") or 0,
                 "detail": stat.get("detail") or "",
                 "finished_at": _now(),
-            })
+            }, owner=kind)
         finally:
             conn.close()
     except BaseException as exc:  # noqa: BLE001 - 线程里任何异常都不能外泄
@@ -1626,13 +1636,19 @@ def _desc_worker(task_id: str, kind: str, limit: int) -> None:
             _desc_patch(task_id, {
                 "running": False, "pause": False, "phase": "error",
                 "detail": f"识别中断：{exc}"[:200], "finished_at": _now(),
-            })
+            }, owner=kind)
         except Exception:  # noqa: BLE001
             pass
 
 
 def _desc_ctl(task_id: str, action: str, kind: str = "image", limit: int = 0) -> dict:
-    """控制/查询图像与视频描述任务。``action``: start | pause | resume | cancel | status。"""
+    """控制/查询图像与视频描述任务。``action``: start | pause | resume | cancel | status。
+
+    互斥规则（2026-12-14 放宽）：同一个检材同时只跑一类批（图片/视频），但
+    **取消受理不再被另一类的存在挡住**——用户必须永远能停止正在跑的那一类
+    （「视频停止后图片按钮用不了」的直接解法：先让停止真正可达）。
+    start 仍互斥：另一类在跑（含暂停）时拒绝并给可操作提示。
+    """
     from engine import media_asr, media_vision
     if not _task_db_path(task_id).exists():
         raise _Err("task_not_found", f"task {task_id} has no parsed data")
@@ -1651,10 +1667,11 @@ def _desc_ctl(task_id: str, action: str, kind: str = "image", limit: int = 0) ->
                     job["pause"] = False
                     job["updated_at"] = _now()
                     return {"started": True, "resumed": True, **_desc_snapshot(task_id)}
+                other = str(job.get("kind") or "image")
                 return {"started": False, "reason": (
-                    "另一类识别任务还没结束（暂停中），先回到那一条点继续或取消"
-                    if job.get("pause") else "这个检材已经有识别任务在跑"),
-                    **_desc_snapshot(task_id)}
+                    f"「{'视频分析' if other == 'video' else '画面识别'}」还在跑（可能暂停中），"
+                    f"点它的「停止」结束后再开始这一类"),
+                        **_desc_snapshot(task_id)}
             _DESC_JOBS[task_id] = {
                 "running": True, "pause": False, "phase": "scanning", "kind": kind,
                 "total": 0, "done": 0, "ok": 0, "empty": 0, "unsupported": 0,
@@ -1674,10 +1691,19 @@ def _desc_ctl(task_id: str, action: str, kind: str = "image", limit: int = 0) ->
                 job["updated_at"] = _now()
         return {"paused": action == "pause", **_desc_snapshot(task_id)}
     if action == "cancel":
+        # 取消受理不受互斥限制：对「另一类在跑」的检材，用户点停止必须生效。
+        # worker 在下一个检查点（分文件粒度）看到 cancel=True 就退出；单条
+        # analyze_video 内部最长 60s 不可中断，这是硬边界，受理响应立即返回。
         with _DESC_LOCK:
             if task_id in _DESC_JOBS:
                 _DESC_JOBS[task_id]["cancel"] = True
                 _DESC_JOBS[task_id]["pause"] = False
+                # 立即翻 running：让互斥闸在「单条收尾窗口」里就放行新批次，
+                # 而不是让用户干等 worker 线程真正退出（可达 60s+）。
+                # worker 收尾时的 _desc_patch 会覆盖非 running 字段（统计/
+                # phase），running=False 与之一致，无竞态。
+                _DESC_JOBS[task_id]["running"] = False
+                _DESC_JOBS[task_id]["updated_at"] = _now()
         return {"cancelled": True, **_desc_snapshot(task_id)}
     return _desc_snapshot(task_id)
 
