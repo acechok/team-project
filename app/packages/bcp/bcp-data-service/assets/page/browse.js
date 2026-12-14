@@ -3390,14 +3390,29 @@
     bindMid(mid)
   }
 
-  /** 中栏内容：选中账号 → 会话列表；只选应用 → 本机账号列表。 */
+  /** 中栏内容：选中账号 → 会话列表；只选应用 → 本机账号列表。
+   *  例外（2026-12-14 闲鱼直达）：该应用识别不到任何本机账号（所有账号行
+   *  owner_account 都是空串，采集端没记 B040002）时，账号清单是一条死路——
+   *  点账号行 selectAccount 传回空串，state.chatOwner 仍是 ''，与「没选账号」
+   *  不可区分，renderMid 永远落回账号清单，会话列表永远出不来（右栏 KPI
+   *  显示「9 个会话」但中栏空白）。此时直接进会话清单分支：midConvs 的
+   *  过滤条件 (item.owner_account||'')===(state.chatOwner||'') 空串对空串
+   *  本就兼容，9 个会话自然列出；后端 _chat_conv_where 对空 owner 不加条件。
+   *  混合态（部分账号有 owner）不受影响：noAccounts 要求全部为空才直达。 */
   function renderMid() {
     const index = chatIndexOf(state.taskId)
     if (!index.loaded) {
       return '<div class="db-mid-head"><h3>会话索引</h3></div>'
         + '<div class="db-mid-empty">正在加载会话索引…</div>'
     }
-    return state.chatOwner.length > 0 ? midConvListHtml() : midAccountsHtml()
+    if (state.chatOwner.length > 0) return midConvListHtml()
+    const accounts = index.accounts[state.chatApp] || []
+    const noAccounts = accounts.length === 0
+      || accounts.every((a) => (a.owner_account || '') === '')
+    const hasEmptyOwnerConvs = (index.convs[state.chatApp] || [])
+      .some((c) => (c.owner_account || '') === '')
+    if (noAccounts && hasEmptyOwnerConvs) return midConvListHtml()
+    return midAccountsHtml()
   }
 
   /** 中栏 · 本机账号列表（应用级）：点头像行选中账号，右侧给应用概览。 */
@@ -3504,7 +3519,9 @@
         + '" data-act="mtab" data-tab="' + tab.key + '">'
         + tab.label + ' <i>' + fmtNum(counts[tab.key]) + '</i></button>'
       : '')).join('')
-    const name = account ? (account.owner_name || account.owner_account) : state.chatOwner
+    // 空 owner（闲鱼类采集端没记本机账号）时标题兜底，不留白。
+    const name = account ? (account.owner_name || account.owner_account)
+      : (state.chatOwner || '未归属账号（本机账号未采集）')
     return '<div class="db-mid-head"><h3>' + esc(name) + ' · 会话</h3>'
       + '<span class="db-mid-cnt">' + fmtNum(all.length) + '</span></div>'
       + '<div class="db-mid-tabs">' + tabs + '</div>'
@@ -3569,7 +3586,9 @@
       .filter((item) => (item.owner_account || '') === (state.chatOwner || ''))
     const msgs = convs.reduce((sum, conv) => sum + (Number(conv.msg_count) || 0), 0)
     const tone = APP_TONE[app ? app.app_name : ''] || 'other'
-    const name = account ? (account.owner_name || account.owner_account) : state.chatOwner
+    // 空 owner（闲鱼类）时标题兜底「未归属账号」，与中栏口径一致。
+    const name = account ? (account.owner_name || account.owner_account)
+      : (state.chatOwner || '未归属账号（本机账号未采集）')
     const kpis = [
       [fmtNum(convs.length), '个会话'],
       [fmtNum(msgs), '条消息'],

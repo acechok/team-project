@@ -75,6 +75,19 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
     except (AttributeError, ValueError):  # pragma: no cover - non-reconfigurable stream
         pass
 
+# Linux 部署实测（2026-12-14，Kali VM + gdb 栈取证）：宿主 spawn 时会把
+# 子进程 stdout/stderr 管道置为非阻塞（fdinfo flags 0o4002 = O_RDWR|O_NONBLOCK；
+# stdin 保持阻塞 0o2）。桥的协议写入走阻塞语义（write+flush 一把梭），
+# 一旦 write 撞上 EAGAIN，BlockingIOError 让回包帧直接丢失——宿主侧只能
+# 干等 30s 超时（chatIndex 实证：错误帧 143B 写入即抛，宿主 30.0s 超时）。
+# 这里强制恢复两条输出管道的阻塞语义。Windows 管道本就阻塞，set_blocking
+# 是无害 no-op；极端 stdio（如内存流）没有该属性，跳过。
+for _fd_no in (1, 2):
+    try:
+        os.set_blocking(_fd_no, True)
+    except (AttributeError, OSError):  # pragma: no cover - exotic stdio
+        pass
+
 # The vendored engine root is the child's working directory. The engine mixes
 # package-qualified (`from engine.x import`) and flat (`from gab_dict import`)
 # imports, so both the root and its `engine/` subdirectory must be importable —

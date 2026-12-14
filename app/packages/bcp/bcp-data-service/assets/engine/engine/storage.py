@@ -2501,6 +2501,101 @@ class RecordStore:
             return label
         return f"应用 {code}"
 
+    # ---- 同名 App 跨码合并（2026-12-14 展示修复） ------------------------------
+    # 背景：同一物理 App 的数据可能落在两个应用码下（如抖音 1400036 + 计分码
+    # 1039999），树上出现两个同名节点，账号/会话被拆在两码名下。合并只发生在
+    # 读取层展示视图，不写库、不动 chat_conversations 物化表（铁律 3）；
+    # merged_app_codes 保留审计线索，可随时回退。
+
+    @staticmethod
+    def _merge_platform_rows(rows: list) -> list:
+        """把显示名相同的平台行合并成一行（同名 App 跨码合并）。
+
+        rows 各项已带调用方逐码解析好的 ``app_name``，聚合键就是它（空名/兜底名
+        「应用 <码>」各不相同，天然不并）。同名组：代表码取组内 total_messages
+        最高的行（输入行序即 msg_count 降序，主码在前），其余码收进新增
+        ``merged_app_codes`` 审计字段；total_messages / account_count /
+        conversation_count 及已 annotate 的 chat_total / unattributed_messages
+        求和；合并后按 total_messages 降序。任何异常整体兜底原样返回——
+        永不炸树。
+        """
+        try:
+            groups: dict = {}
+            order: list = []
+            for item in rows:
+                key = str(item.get("app_name") or "")
+                if key not in groups:
+                    groups[key] = []
+                    order.append(key)
+                groups[key].append(item)
+            out: list = []
+            for key in order:
+                members = groups[key]
+                if len(members) == 1:
+                    out.append(members[0])
+                    continue
+                lead = max(members, key=lambda r: int(r.get("total_messages") or 0))
+                merged = dict(lead)
+                merged["merged_app_codes"] = [str(r.get("app_code") or "")
+                                              for r in members if r is not lead]
+                for field in ("total_messages", "account_count", "conversation_count",
+                              "chat_total", "unattributed_messages"):
+                    if any(field in r for r in members):
+                        merged[field] = sum(int(r.get(field) or 0)
+                                            for r in members if field in r)
+                out.append(merged)
+            out.sort(key=lambda r: int(r.get("total_messages") or 0), reverse=True)
+            return out
+        except Exception:
+            return rows
+
+    def _display_app_codes(self, app_code: str) -> list:
+        """展示层归属：应显示在 ``app_code`` 名下的全部物理码 ``[代表码, ...]``。
+
+        同名 App 跨码合并后，中栏账号/会话清单要把并入码名下的数据一并列出：
+        返回 ``[代表码] + 显示名相同的其余码``。全部聊天码集合取
+        ``SELECT DISTINCT app_code FROM chat_conversations``（单列 DISTINCT，
+        毫秒级，进程内缓存）；显示名判定按码缓存，避免重复做计分扫描。查询
+        失败退回 ``[app_code]``——最坏退回合并前行为，不丢数据也不炸。
+        """
+        ac = str(app_code or "").strip()
+        if not ac:
+            return []
+        cache: dict = self.__dict__.setdefault("_display_codes_cache", {})
+        try:
+            codes = cache.get("#codes")
+            if codes is None:
+                with self._lock:
+                    codes = []
+                    for (c,) in self._conn.execute(
+                            "SELECT DISTINCT app_code FROM chat_conversations "
+                            "WHERE app_code IS NOT NULL AND app_code <> ''").fetchall():
+                        code = str(c or "").strip()
+                        if code:
+                            codes.append(code)
+                cache["#codes"] = codes
+            labels: dict = cache.setdefault("#labels", {})
+            want = labels.get(ac)
+            if want is None:
+                want = self.chat_app_name(ac)
+                labels[ac] = want
+            out = [ac]
+            for code in codes:
+                if code == ac:
+                    continue
+                label = labels.get(code)
+                if label is None:
+                    try:
+                        label = self.chat_app_name(code)
+                    except Exception:
+                        label = code
+                    labels[code] = label
+                if label == want:
+                    out.append(code)
+            return out
+        except Exception:
+            return [ac]
+
     def _resolve_app_label(self, app_code: str) -> str:
         """兼容入口：只返回标签。见 _resolve_app_label_ex。"""
         return self._resolve_app_label_ex(app_code)[0]
@@ -2824,6 +2919,7 @@ class RecordStore:
                     # total_messages 只数进了会话树的行；补上总行数与未进树条数，
                     # 否则「N 条消息」会被读成该应用的全部消息（实测差 2%~5%）。
                     self._annotate_unattributed(result)
+                    result = self._merge_platform_rows(result)
                     return result
             except Exception:
                 pass  # 物化表不存在（极旧库），回退全表扫描
@@ -2851,6 +2947,7 @@ class RecordStore:
                 "account_count": int(accs or 0),
                 "conversation_count": 0,
             })
+        result = self._merge_platform_rows(result)
         return result
 
     # ============================================================
@@ -2908,6 +3005,7 @@ class RecordStore:
                 "account_count": int(accs or 0),
                 "conversation_count": int(convs or 0),
             })
+        result = self._merge_platform_rows(result)
         return result
 
     def get_moment_platforms(self) -> list:
@@ -3079,12 +3177,15 @@ class RecordStore:
         with self._lock:
             # 旧库兼容 / 注册表扩容：物化表缺模块时按模块补建
             self._ensure_chat_conv_modules()
+            # 同名 App 跨码合并（读取层展示视图）：并入码名下的会话一并展示；
+            # 行内 app_code 保持各自行真实码，定位/线索映射键不变。
+            codes = self._display_app_codes(ac)
             # 优先走物化表
             sql = ("SELECT app_code, owner_account, module_code, peer_account, peer_nickname, "
                    "  group_name, msg_count, img_count, voice_count, video_count, deleted_count, "
                    "  first_time, last_body, last_time "
-                   "FROM chat_conversations WHERE app_code = ?")
-            params = [ac]
+                   f"FROM chat_conversations WHERE app_code IN {_ph(codes)}")
+            params = list(codes)
             if own:
                 sql += " AND owner_account = ?"
                 params.append(own)
@@ -3210,14 +3311,16 @@ class RecordStore:
         if not ac:
             return []
         with self._lock:
+            # 同名 App 跨码合并：并入码名下的本机账号一并展示（读取层，不写库）
+            codes = self._display_app_codes(ac)
             rows = self._conn.execute(
                 "SELECT owner_account, SUM(msg_count), SUM(img_count), SUM(voice_count), "
                 "  SUM(video_count), "
                 "  SUM(CASE WHEN module_code IN " + PRIVATE_SQL + " THEN 1 ELSE 0 END), "
                 "  SUM(CASE WHEN module_code IN " + GROUP_SQL + " THEN 1 ELSE 0 END), "
                 "  MIN(first_time), MAX(last_time) "
-                "FROM chat_conversations WHERE app_code = ? "
-                "GROUP BY owner_account ORDER BY 2 DESC", (ac,)).fetchall()
+                f"FROM chat_conversations WHERE app_code IN {_ph(codes)} "
+                "GROUP BY owner_account ORDER BY 2 DESC", list(codes)).fetchall()
             if not rows:
                 return []
             names = self._chat_owner_names(ac, [row[0] for row in rows])

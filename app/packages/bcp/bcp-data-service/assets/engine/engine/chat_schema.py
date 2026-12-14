@@ -103,12 +103,28 @@ def direction_of(cv: dict, module_code, my_account: str = "") -> str:
     * 私聊：H040002 01=收 02=发；
     * 两类模块里 H040002=99 都是系统提示（撤回/红包/拍了拍/入群…），不属于
       任何一方的发言 → notice。调用方必须把它画成中性提示，不能当作对方发言。
+    * 采集端合成的系统消息（B060004 以 ``systemmsg_`` 开头）没有真实发送者
+      （B060002 空）也没有正文（H040001 空），且不是本机发出（H040002≠02）——
+      这种行画成「对方收到的空气泡」是错的，同样归 notice（2026-12-14）。
+      四条件同时成立才判，正常带正文的系统消息不受影响。
     """
     cv = cv or {}
     raw = str(cv.get("H040002") or "").strip()
     if raw == DIR_NOTICE:
         return "notice"
     if kind_of(module_code) == GROUP:
+        # 采集端合成的系统消息（B060004 以 ``systemmsg_`` 开头）没有真实发送者
+        # （B060002 空）也没有正文（H040001 空），H040002 又被误写成 '01'——
+        # 这种行画成「对方收到的空气泡」是错的，归 notice（2026-12-14）。
+        # 仅群聊分支：私聊 02=本机发出是权威语义，不被前缀覆盖。
+        # 四条件同时成立才判，正常带正文的系统消息不受影响。
+        body = str(cv.get("H040001") or "").strip()
+        sys_acc = str(cv.get("B060004") or "").strip()
+        if (raw != DIR_SEND
+                and body == ""
+                and sys_acc.startswith("systemmsg_")
+                and str(cv.get("B060002") or "").strip() == ""):
+            return "notice"
         sacc = str(cv.get("B060002") or "").strip()
         mine = str(my_account or cv.get("B040002") or "").strip()
         return "sent" if sacc and mine and sacc == mine else "received"
