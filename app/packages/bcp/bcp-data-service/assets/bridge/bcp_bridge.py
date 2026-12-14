@@ -4820,8 +4820,8 @@ def _safe_warm_documents() -> None:
     第一个上传检材的用户不再买单。
 
     必须在 ASR 之前完成：onnxruntime.dll 与 sherpa 的 onnxruntime.dll 是
-    两份拷贝，串行加载避免 LoadLibrary 期间互拖（同 _safe_warm_media 的教训）。
-    所以预热顺序：文档链（快、无模型加载）→ 视觉 → ASR。
+    两份拷贝，串行加载避免 LoadLibrary 期间互拖（同 _safe_warm_media 旧版教训）。
+    现行预热顺序（2026-12-14 调整）：视觉 → 文档链 → ASR，见 _safe_warm_media。
     """
     try:
         started = time.time()
@@ -4836,18 +4836,26 @@ def _safe_warm_documents() -> None:
 
 
 def _safe_warm_media() -> None:
-    """预热链：文档链 → 视觉 → 语音（延后），串行。
+    """预热链：视觉 → 文档链 → 语音（延后），串行。
 
-    视觉（PIL + PyAV）通常 0.2 秒内完成，做完就放行图片识别。
+    视觉必须最前（2026-12-14 教训）：``_WARM_DONE`` 是单条「识别画面」的放行
+    信号（mediaDescribe 带 path 时最长等 120 秒），而它原来排在分钟级的文档链
+    预热后面——bridge 冷启动窗口里点图片识别，按钮就干等两分钟，用户看到的就是
+    「分析中…但按钮没变化」。视觉只 import PIL + PyAV，实测 0.2 秒完成，放在
+    第一个位置把单条识别的冷启动等待从「分钟级」压到「亚秒级」。
 
-    语音这一步要延后：``media_asr.available()`` 在桥接进程里实测要 59–99 秒
+    文档链随后：markitdown→onnxruntime(49MB DLL)+numpy 首载分钟级，仍要在 ASR
+    之前完成——onnxruntime.dll 与 sherpa 的那份是两份拷贝，串行加载避免
+    LoadLibrary 期间互拖（同 _safe_warm_media 旧版教训）。
+
+    语音仍延后最后：``media_asr.available()`` 在桥接进程里实测要 59–99 秒
     （同样代码在裸解释器里只要 0.36 秒；多线程 + 原生库首载叠加后完全变样），
-    而    这段时间它一直占着 GIL，把同时在跑的图片识别拖到超时。延后启动的代价
-    只是「导入检材后的自动批量转写晚半分钟开始」，用户看不到。
+    而这段时间它一直占着 GIL。放最后只影响「导入后的自动批量转写晚开始」，
+    用户看不到；绝不能挡在视觉或文档链前面。
     """
     _WARM_STARTED.set()
-    _safe_warm_documents()
     _safe_warm_vision()
+    _safe_warm_documents()
     time.sleep(_ASR_WARM_DELAY_S)
     _safe_warm_asr()
 

@@ -2849,6 +2849,14 @@
    * 视频在引擎侧是两层：抽帧交视觉模型描述 + 音轨交语音识别转写，合并成一段
    * 文字（画面：… / 音轨：…）。视觉模型未配置时视频仍会拿到音轨文字，此时
    * 提示里会带上「画面未识别」的原因，而不是整条失败。
+   *
+   * 2026-12-14 两处加固（起因：视觉模型没配好→失败→补配后再点，按钮停在
+   * 「分析中…」看不到任何变化）：
+   * ① 按钮文案带秒表（每秒刷新），用户能看出「在跑」而不是「卡死」；正常
+   *    单条 1-5 秒返回，秒表多半一闪而过。
+   * ② 190 秒前端兜底超时（宿主 engine.request 180 秒期限 + 10 秒余量）：
+   *    api() 的 fetch 没有超时，链路任何一环挂死时按钮会永远停在「分析中…」。
+   *    断开后按钮立即恢复可点，并给出能照着办的重试提示。
    * @param button - 带 data-path / data-kind 的按钮。
    */
   async function describeOne(button) {
@@ -2858,12 +2866,24 @@
     if (state.descBusy[path]) return
     state.descBusy[path] = true
     button.disabled = true
+    // 秒表：证明请求活着。A1 豁免同理——只动这一个按钮，不碰别的 DOM。
+    const startedAt = Date.now()
     button.textContent = '分析中…'
+    const ticker = setInterval(() => {
+      const live = document.querySelector('.db-mdesc-btn[data-path="' + CSS.escape(path) + '"]')
+      if (!live) { clearInterval(ticker); return }
+      live.textContent = '分析中…（' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）'
+    }, 1000)
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    const abortTimer = controller
+      ? setTimeout(() => controller.abort(), 190 * 1000)
+      : null
     try {
       const out = await api('describe', {}, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ task: state.taskId, path }),
+        ...(controller ? { signal: controller.signal } : {}),
       })
       const text = String((out && out.text) || '').trim()
       applyDesc(path, text)
@@ -2876,8 +2896,14 @@
         toast(descFailText(out))
       }
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error))
+      const aborted = Boolean(abortTimer) && error instanceof DOMException
+        && error.name === 'AbortError'
+      toast(aborted
+        ? '分析超时（190 秒无响应）：视觉服务可能没响应，检查模型配置或稍后点「重新识别」重试'
+        : (error instanceof Error ? error.message : String(error)))
     } finally {
+      if (ticker) clearInterval(ticker)
+      if (abortTimer) clearTimeout(abortTimer)
       delete state.descBusy[path]
       const stale = document.querySelector('.db-mdesc-btn[data-path="' + CSS.escape(path) + '"]')
       if (stale) {
