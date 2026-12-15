@@ -56,6 +56,17 @@ def _availability(conn) -> dict:
     }
     if not _has_table(conn, "media_refs"):
         return out
+    # 兜底建 lower(rel_key) 表达式索引（幂等，~0.1s）：_availability 的三表
+    # 连接按 lower(rel_key) 等值连接。旧库可能没走到 media_store.ensure_schema
+    # 的新索引段（只读连接/旧代码打开过），缺索引时这条 SQL 是 refs×files×texts
+    # 全表嵌套循环，大库上分钟级——在这里补齐，保证任何打开路径都带索引。
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_media_refs_lkey ON media_refs(lower(rel_key))")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_media_files_lkey ON media_files(lower(rel_key))")
+        if _has_table(conn, "media_texts"):
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_media_texts_lkey ON media_texts(lower(rel_key))")
+    except Exception as exc:  # noqa: BLE001 - 只读连接建不了索引时照旧跑（慢但正确）
+        logger.debug("lower(rel_key) 索引补建跳过: %s", exc)
     with_texts = _has_table(conn, "media_texts")
     text_join = (
         "LEFT JOIN media_texts t ON lower(t.rel_key) = lower(r.rel_key) "

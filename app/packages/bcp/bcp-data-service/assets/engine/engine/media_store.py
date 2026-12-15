@@ -264,6 +264,14 @@ def ensure_schema(conn) -> None:
     try:
         conn.executescript(_MEDIA_DDL)
         conn.execute("CREATE INDEX IF NOT EXISTS ix_media_refs_rid ON media_refs(record_id)")
+        # lower(rel_key) 表达式索引：_availability 的三表连接按 lower(rel_key)
+        # 等值连接，没有它 SQLite 只能对 refs×files×texts 做全表嵌套循环——
+        # 6.5 万引用 × 5.7 万文件 × 3.2 万文本在 1.17GB 检材上实测 12 分钟起步，
+        # priorWork/mediaCoverage 直接烧满宿主 30 秒应答期限（桥还会被这几条
+        # 线程占满 CPU 拖累其它操作）。建索引实测 0.1 秒，查询从分钟级到 0.15 秒。
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_media_refs_lkey ON media_refs(lower(rel_key))")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_media_files_lkey ON media_files(lower(rel_key))")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_media_texts_lkey ON media_texts(lower(rel_key))")
     except Exception as exc:  # noqa: BLE001
         logger.warning("媒体表建表失败（媒体能力不可用）: %s", exc)
         return
