@@ -7087,22 +7087,31 @@ def _op_term_mine(req: dict) -> dict:
     candidates.sort(key=lambda x: -x[1])
 
     # 高阶吸收：若 g 是某更长候选的真前缀且更长候选频次相近，丢弃短 gram
-    # （「跑分平」被「跑分平台」吸收）。用长度降序 + 前缀索引避免 O(n²)。
-    long_set = {g for g, _, _ in candidates if len(g) >= 3}
+    # （「跑分平」被「跑分平台」吸收）。按（长度, 长度n的前缀）分桶：构建一次
+    # O(候选数 × max_len)，查询 O(1)，替代旧的每候选线性扫全集。
+    _grams_by_len_n_prefix: dict = {}
+    for other in candidates:
+        _o = other[0]
+        if len(_o) < 3:
+            continue
+        for _n in range(3, len(_o)):
+            _grams_by_len_n_prefix.setdefault((_n, _o[:_n]), []).append(_o)
     absorbed = set()
     for g, _, _ in candidates:
         L = len(g)
         if L < 3:
             continue
         for n in range(L + 1, max_len + 1):
-            # g 的父候选：以 g 开头、长度 n 的 gram
+            # g 的父候选：以 g 开头、长度 n 的 gram。按（长度, 前缀）分桶后
+            # O(1) 查找——旧实现对每个候选线性扫 long_set 全集，候选上万时
+            # 是 candidates × long_set 的乘积级循环（实测 58 万行检材上烧
+            # 10 分钟+，宿主 30 秒期限必超）。max_len ≤ 6，桶内存量有限。
             parent_count = 0
             parent = None
-            for other in long_set:
-                if len(other) == n and other.startswith(g):
-                    parent_count = gram_count.get(other, 0)
-                    parent = other
-                    break
+            for other in _grams_by_len_n_prefix.get((n, g), ()):
+                parent_count = gram_count.get(other, 0)
+                parent = other
+                break
             if parent and parent_count >= gram_count[g] * 0.6:
                 absorbed.add(g)
                 break
@@ -9441,7 +9450,16 @@ async def _handle(req: dict) -> None:
         elif op == "moneyFlow":
             result = await asyncio.to_thread(_op_money_flow, req)
         elif op == "termMine":
-            result = await asyncio.to_thread(_op_term_mine, req)
+            # 全量 n-gram 扫描在 58 万行检材上实测 ~130s（纯算力，超出宿主
+            # 30s 应答期限）。按参数+库版本签名缓存：同一检材重复调用（模型
+            # 换 top/min_docs 重试是常态）第一次慢、之后秒回。
+            _tm_task = str(req.get("taskId") or "")
+            _tm_key = ("termMine:" + _tm_task + ":" +
+                       json.dumps([req.get(k) for k in
+                                   ("min_len", "max_len", "top", "min_docs", "module_code")],
+                                  sort_keys=True))
+            result = await asyncio.to_thread(
+                lambda: _cached([_tm_task], _tm_key, lambda: _op_term_mine(req)))
         elif op == "anomalyScan":
             result = await asyncio.to_thread(_op_anomaly_scan, req)
         elif op == "groupSenders":
@@ -9451,7 +9469,12 @@ async def _handle(req: dict) -> None:
         elif op == "eventWindow":
             result = await asyncio.to_thread(_op_event_window, req)
         elif op == "networkMining":
-            result = await asyncio.to_thread(_op_network_mining, req)
+            # 两遍全量扫描在 42 万行上实测 ~12s，首调压 30s 期限的线；防御性
+            # 缓存：同检材重复调用第二次秒回（handler 只读 taskId，无需参数签名）。
+            _nm_task = str(req.get("taskId") or "")
+            result = await asyncio.to_thread(
+                lambda: _cached([_nm_task], "networkMining:" + _nm_task,
+                                lambda: _op_network_mining(req)))
         elif op == "exportReport":
             result = await asyncio.to_thread(_op_export_report, req)
         elif op == "reportPath":
