@@ -511,23 +511,26 @@ function narrowScope(scope: readonly string[], requested: string[] | undefined):
 /**
  * Register one tool, naming the offender when its definition is rejected.
  * The host value-schema DSL throws at `defineTool`/`register` time on
- * unsupported JSON-Schema keywords (e.g. `maxItems`); a bare loop over
- * `ctx.tools.register` then loses EVERY bcp_* tool to one bad schema —
- * the analyst goes blind with no signal why. Per-tool containment keeps
- * the remaining 16 tools serving while the failure is logged loudly.
+ * unsupported JSON-Schema keywords (e.g. an object-level `required` array);
+ * a bare loop over `ctx.tools.register` then loses EVERY bcp_* tool to one
+ * bad schema — the analyst goes blind with no signal why. defineTool is
+ * INSIDE the try via the thunk argument: a compile failure must stay
+ * contained per tool, the way it reads. Per-tool containment keeps the
+ * remaining tools serving while the failure is logged loudly (console.error
+ * reaches server.log through the shell redirection, unlike cordis warn).
  */
-function registerTool(ctx: Context, definition: ReturnType<typeof defineTool>): void {
+function registerTool(ctx: Context, define: () => ReturnType<typeof defineTool>): void {
   try {
-    ctx.tools.register(definition)
+    ctx.tools.register(define())
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error)
-    console.error(`[bcp-forensics-tool] register failed for ${definition.name}: ${detail}`)
+    console.error(`[bcp-forensics-tool] register failed: ${detail}`)
   }
 }
 
 /** Register the BCP analysis tools in the scope that resolved the `bcp` service. */
 function registerBcpTools(ctx: Context): void {
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_prior_work',
     description: PRIOR_WORK_DESCRIPTION,
     parameters: {
@@ -557,7 +560,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_query_clues',
     description: QUERY_CLUES_DESCRIPTION,
     parameters: {
@@ -625,7 +628,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_save_clue',
     description: SAVE_CLUE_DESCRIPTION,
     parameters: {
@@ -777,7 +780,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_update_clue',
     description: 'Correct content fields of an already-saved clue IN PLACE (11.12). '
       + 'When you discover a filed clue is wrong - speaker direction reversed, '
@@ -825,7 +828,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_retire_clue',
     description: 'Soft-retire a saved clue WITHOUT deleting it (11.12): the row stays '
       + 'in the library for the audit trail but is excluded from new chains and '
@@ -872,7 +875,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_build_chain',
     description: BUILD_CHAIN_DESCRIPTION,
     parameters: {
@@ -965,7 +968,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_export_report',
     description: EXPORT_REPORT_DESCRIPTION,
     parameters: {
@@ -1016,7 +1019,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_kb_search',
     description: KB_SEARCH_DESCRIPTION,
     parameters: {
@@ -1047,7 +1050,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_corroborate',
     description: CORROBORATE_DESCRIPTION,
     parameters: {
@@ -1083,7 +1086,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_money_flow',
     description: MONEY_FLOW_DESCRIPTION,
     parameters: {
@@ -1119,7 +1122,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_anomaly',
     description: ANOMALY_DESCRIPTION,
     parameters: {
@@ -1147,7 +1150,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_term_mine',
     description: 'Mine HIGH-FREQUENCY UNUSUAL TERMS from the corpus (11.12, pure '
       + 'statistics — no LLM call, costs nothing). Returns terms that appear '
@@ -1186,7 +1189,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_pivot',
     description: 'PIVOT LENS: group one module by a column and aggregate in ONE call '
       + '(v5.6.0). Answers "which group/who/which day ranks first" without paging raw '
@@ -1236,7 +1239,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_anomaly_detect',
     description: 'STATISTICAL OUTLIER SCAN over one numeric column of one module '
       + '(v5.6.0, deterministic - no LLM): iqr (robust, default), zscore, or '
@@ -1283,7 +1286,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_time_series',
     description: 'TIME TREND LENS: bucket the evidence by hour/day/week/month and '
       + 'return counts (or sums) per bucket with a linear trend hint (v5.6.0). '
@@ -1330,7 +1333,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_timeline',
     description: 'EVENT-RESTORATION BACKBONE: one merged, time-ascending timeline '
       + 'across every source (chat/transfers/calls/SMS/location/media/documents) '
@@ -1375,7 +1378,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_read_document',
     description: 'READ A SESSION DOCUMENT: convert a document the user uploaded into '
       + 'this conversation (interrogation transcript 笔录, complaint letter, contract, '
@@ -1410,7 +1413,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_entity_link',
     description: ENTITY_LINK_DESCRIPTION,
     parameters: {
@@ -1437,7 +1440,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_event_window',
     description: EVENT_WINDOW_DESCRIPTION,
     parameters: {
@@ -1472,7 +1475,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_network_mining',
     description: NETWORK_MINING_DESCRIPTION,
     parameters: {},
@@ -1489,7 +1492,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_group_senders',
     description: 'Aggregate GROUP-CHAT senders (020600): who talks the most in a group, '
       + 'how many messages one person sent in one group, and the wxid + nickname mapping '
@@ -1537,7 +1540,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_query',
     description: QUERY_DESCRIPTION,
     parameters: {
@@ -1628,7 +1631,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_stats',
     description: STATS_DESCRIPTION,
     parameters: {
@@ -1710,7 +1713,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_media_look',
     description: MEDIA_LOOK_DESCRIPTION,
     parameters: {
@@ -1775,7 +1778,7 @@ function registerBcpTools(ctx: Context): void {
     },
   }))
 
-  registerTool(ctx, defineTool({
+  registerTool(ctx, () => defineTool({
     name: 'bcp_run_code',
     description: RUN_CODE_DESCRIPTION,
     parameters: {
@@ -1828,7 +1831,16 @@ function registerBcpTools(ctx: Context): void {
  * @param ctx - context owning the `tools` registry.
  */
 export function apply(ctx: Context): void {
-  ctx.inject(['bcp'], (bcpCtx) => { registerBcpTools(bcpCtx) })
+  // Startup probe: console.error reaches server.log via the start.cmd shell
+  // redirection, unlike cordis logger.warn (no console exporter on this
+  // profile). Three lines mark apply entry, tool registration start and
+  // completion, so a silent partial mount is diagnosable from server.log.
+  console.error('[bcp-forensics-tool] apply entered: registering inject watchers')
+  ctx.inject(['bcp'], (bcpCtx) => {
+    console.error('[bcp-forensics-tool] bcp service resolved: registering tools now')
+    registerBcpTools(bcpCtx)
+    console.error('[bcp-forensics-tool] tools registered: done')
+  })
   // Persistent expert guidance: bound per session and rendered into the system
   // prompt on every assembly. Switching an expert only updates the session
   // binding (POST /bcp/api/experts/bind) — this section never sends a message,

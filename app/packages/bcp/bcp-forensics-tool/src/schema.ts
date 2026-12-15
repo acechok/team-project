@@ -390,36 +390,39 @@ export const CORROBORATE_FAMILY_SCHEMA = {
 
 /** Success-or-error output for the cross-module corroboration sweep.
  *
- * 宿主 value-schema DSL 三个硬约束（2026-12-15 实测，违者整支 oneOf 判
- * matched 0）：
- *   1. `required` 只接受字符串数组——写在属性声明里的 `required: true` 布尔
- *      是非法 schema，校验器把该属性当坏节点、整个对象判 "must be a lossless
- *      JSON value"。本文件历史写法全是布尔 required，正是 10 次
- *      SCHEMA_REJECT 的根因；本次一并迁到对象级 required 数组形态。
+ * 宿主 value-schema DSL 硬约束（2026-12-15 二次实测，读 core/tools/src/schema.ts
+ * 编译器源码确认，违者 defineTool 直接抛 JsonSchemaError）：
+ *   1. `required` 只接受属性级布尔 `required: true`（编译器 property 任务
+ *      292-295 行专门校验并收集）。对象级 `required: ['a','b']` 数组是非法
+ *      键——对象节点白名单只有 type/properties/additionalProperties，oneOf
+ *      分支节点更是只允许注解键，报错形如 "schema.oneOf[0].required is not
+ *      supported by the value schema DSL"。注意：这与他处 HTTP 层用的原生
+ *      JSON Schema（required 数组）是两套方言，不可混写。
  *   2. 不支持 `type: ['string','null']` 数组——可空字段用嵌套
  *      `oneOf: [{type:'string'}, {type:'null'}]`。
  *   3. 桥对可选项恒返 `null` 值（键不省略），所以可空字段必须声明成可空，
- *      不能只写 `type:'string'`。 */
+ *      不能只写 `type:'string'`——否则输出校验 SCHEMA_REJECT（10 次实例的
+ *      真根因，修复即此处；布尔 required 方言从来不是问题）。 */
 export const CORROBORATE_OUTPUT_SCHEMA = {
   oneOf: [{
     type: 'object',
     additionalProperties: false,
-    required: ['keywords', 'families', 'hit_families', 'silent_families', 'note'],
     properties: {
-      keywords: { type: 'array', items: { type: 'string' } },
+      keywords: { type: 'array', required: true, items: { type: 'string' } },
       since: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       until: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       families: {
         type: 'object',
         additionalProperties: true,
+        required: true,
         description: 'Family name -> {present, hits, samples, matched_keywords}. '
           + 'A present family with hits=0 is SILENT - exclusionary evidence, '
           + 'state it in the chain summary.',
       },
-      hit_families: { type: 'array', items: { type: 'string' } },
-      silent_families: { type: 'array', items: { type: 'string' },
+      hit_families: { type: 'array', required: true, items: { type: 'string' } },
+      silent_families: { type: 'array', required: true, items: { type: 'string' },
         description: 'Families present in the data but with zero hits - exclusionary evidence.' },
-      note: { type: 'string' },
+      note: { type: 'string', required: true },
     },
   }, ERROR_SCHEMA],
 } as const
