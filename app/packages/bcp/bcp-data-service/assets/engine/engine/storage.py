@@ -3205,6 +3205,12 @@ class RecordStore:
             is_group = (kind_of(mod) == GROUP)
             g = {
                 "type": GROUP if is_group else PRIVATE,
+                # 物理应用码：同名 App 跨码合并展示后，同一代表码键下会混着多个
+                # 物理码的会话行（同 peer 同 owner 同 module 都可能成对出现）。
+                # 前端打开会话必须按行自己的物理码过滤消息，否则标题统计与
+                # 消息查询会落到两个不同的会话上（2026-12-15 实证：同群一个
+                # 11,934 条、一个 125 条，界面两套数字互相打架）。
+                "app_code": str(a or ""),
                 "owner_account": str(owner or ""),
                 "module_code": str(mod or ""),
                 # 模块中文名（私聊/群聊/私信）：同一应用有多个同类模块时前端据此标行

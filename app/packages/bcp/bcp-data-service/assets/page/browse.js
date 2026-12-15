@@ -105,6 +105,14 @@
     chatPeer: params.get('peer') || '',
     chatKind: params.get('kind') || '',
     /**
+     * 消息查询用的物理应用码。同名 App 跨码合并展示后，树/中栏的 `chatApp`
+     * 是代表码，而会话行可能物理属于并入码——发 chatTimeline / chat-summary
+     * 必须用行自己的物理码，否则标题统计与消息查询会落到两个不同的会话
+     * （2026-12-15 实证：同群界面同时出现 11,934 与 125 两套数字）。
+     * 空串 = 未定（随 selectChat / 深链补全设置），查询时回落 chatApp。
+     */
+    chatAppQry: params.get('app') || '',
+    /**
      * P1 媒体 Tab：当前会话的消息类型过滤（image|voice|video|file|transfer），
      * 空串 = 全部。深链 `&media=voice` 可直达；syncUrl 一起进 URL。
      */
@@ -616,7 +624,9 @@
     if (state.moduleCode.length > 0) next.set('module', state.moduleCode)
     else next.delete('module')
     // 聊天定位：应用 / 账号 / 类型 / 会话，刷新后回到同一个聊天窗口。
-    const chatKeys = [['app', state.chatApp], ['owner', state.chatOwner],
+    // app 写查询码（物理码优先）：刷新恢复后 selectChat 从它出发才能把
+    // 消息查询落到会话行真正所属的物理码上，而不是代表码。
+    const chatKeys = [['app', state.chatAppQry || state.chatApp], ['owner', state.chatOwner],
       ['kind', state.chatKind], ['peer', state.chatPeer],
       ['media', state.chatMedia]]
     for (const [key, value] of chatKeys) {
@@ -647,6 +657,7 @@
       moduleCode: state.moduleCode,
       view: state.view,
       chatApp: state.chatApp,
+      chatAppQry: state.chatAppQry,
       chatOwner: state.chatOwner,
       chatPeer: state.chatPeer,
       chatKind: state.chatKind,
@@ -686,6 +697,8 @@
     state.chatPeer = text(snap.chatPeer)
     state.chatKind = text(snap.chatKind)
     state.chatMedia = text(snap.chatMedia)
+    // 查询码：快照没有（旧快照）时回落 chatApp——与修复前的行为一致。
+    state.chatAppQry = text(snap.chatAppQry) || text(snap.chatApp)
     state.offset = Math.max(0, Number(snap.offset) || 0)
     state.chatOffset = Math.max(0, Number(snap.chatOffset) || 0)
     state.ovFolded = snap.ovFolded === true
@@ -2094,18 +2107,39 @@
     state.chatPeer = peer
     state.moduleCode = moduleCode || ''
     state.view = 'records'
-    const conv = (chatIndexOf(taskId).convs[appCode] || [])
-      .find((item) => item.peer_account === peer && item.type === kind
+    // 会话清单的键是代表码（platforms 合并后的码）。appCode 可能是物理码
+    // （行 data-app / chatLocate / URL 深链都给物理码）：物理码键没有时，
+    // 找到把该物理码并入的代表码键（merged_app_codes 审计字段）。
+    const convsByApp = chatIndexOf(taskId).convs
+    const repKey = convsByApp[appCode] !== undefined ? appCode
+      : Object.keys(convsByApp).find((key) => {
+        const appRow = (chatIndexOf(taskId).apps || [])
+          .find((a) => a.app_code === key)
+        return Array.isArray(appRow && appRow.merged_app_codes)
+          && appRow.merged_app_codes.includes(appCode)
+      }) || appCode
+    const convList = convsByApp[repKey] || []
+    // 物理码优先匹配：appCode 现在是会话行携带的物理码（中栏/概览行的 data-app），
+    // 同一代表码键下 (peer,type,owner,module) 全同的两行只能靠 app_code 区分。
+    const conv = convList.find((item) => item.peer_account === peer && item.type === kind
+      && (item.owner_account || '') === (owner || '')
+      && (!moduleCode || (item.module_code || '') === moduleCode)
+      && String(item.app_code || '') === appCode)
+      // 老索引（无 app_code）退回旧匹配，行为不变。
+      || convList.find((item) => item.peer_account === peer && item.type === kind
         && (item.owner_account || '') === (owner || '')
-        // 同一应用可能既有 020500 又有 030400，对方相同时是两个会话，按模块区分
         && (!moduleCode || (item.module_code || '') === moduleCode))
+    // 查询码：行自己的物理码优先；老索引没有时回落 appCode（合并前行为）。
+    state.chatAppQry = conv && conv.app_code ? String(conv.app_code) : appCode
+    // 树/账号节点的显示与定位回到代表码键：platforms 里只有代表码。
+    state.chatApp = repKey
     state.chatLabel = conv ? (conv.label || conv.peer_account) : peer
     state.chatMsgs = []
     state.chatTotal = conv ? Number(conv.msg_count) || 0 : 0
     state.chatOffset = 0
     // 树要能定位到当前账号：把应用、账号两级展开（会话清单在中栏，树里无会话行）。
-    state.open['app:' + appCode] = true
-    state.open['acc:' + appCode + '|' + (owner || '')] = true
+    state.open['app:' + repKey] = true
+    state.open['acc:' + repKey + '|' + (owner || '')] = true
     renderTree()
     // 树上的账号行可能排很后（一份检材几百个账号），把它滚进可视区。
     const picked = qs('#dbTree .db-acc-row.active')
@@ -2141,7 +2175,9 @@
       const needCounts = !state.chatMediaCounts[key]
       payload = await api('chatTimeline', {
         task: state.taskId,
-        app: state.chatApp,
+        // 物理码：代表码下混着并入码的会话，用代表码过滤会查到另一个会话
+        // （2026-12-15：标题 11,934 条、正文却是另一个码下 125 条空消息）。
+        app: state.chatAppQry || state.chatApp,
         module: state.moduleCode || (state.chatKind === 'group' ? '020600' : '020500'),
         peer: state.chatPeer,
         owner: state.chatOwner,
@@ -2220,10 +2256,21 @@
 
   /** 当前会话对象（chatIndex 里按六元组定位，找不到返回 null）。 */
   function currentConv() {
-    return (chatIndexOf(state.taskId).convs[state.chatApp] || [])
-      .find((item) => item.peer_account === state.chatPeer && item.type === state.chatKind
-        && (item.owner_account || '') === (state.chatOwner || '')
-        && (!state.moduleCode || (item.module_code || '') === state.moduleCode)) || null
+    const qry = state.chatAppQry || state.chatApp
+    const rows = chatIndexOf(state.taskId).convs[state.chatApp] || []
+    // 物理码优先：同名 App 跨码合并后，同一代表码键下 (peer,type,owner,module)
+    // 完全相同的两行可能物理分属不同码——不加 app_code 区分就分不清「标题
+    // 统计」和「消息查询」到底谁是谁（2026-12-15 界面双数字事故）。
+    const exact = rows.find((item) => item.peer_account === state.chatPeer
+      && item.type === state.chatKind
+      && (item.owner_account || '') === (state.chatOwner || '')
+      && (!state.moduleCode || (item.module_code || '') === state.moduleCode)
+      && String(item.app_code || '') === qry)
+    if (exact) return exact
+    // 老索引（无 app_code 字段）或物理码对不上时退回旧匹配，保底不空。
+    return rows.find((item) => item.peer_account === state.chatPeer && item.type === state.chatKind
+      && (item.owner_account || '') === (state.chatOwner || '')
+      && (!state.moduleCode || (item.module_code || '') === state.moduleCode)) || null
   }
 
   /* ── P1 媒体 Tab ─────────────────────────────────────────────────────── */
@@ -2343,8 +2390,10 @@
    * 「把 A 群的摘要配到 B 群头上」是不能接受的误导。
    */
   function sumKey() {
-    return [state.taskId, state.chatApp, state.moduleCode, state.chatOwner,
-      state.chatPeer, state.chatKind].join('|')
+    // 查询码（物理码）入键：跨码合并下代表码相同、物理码不同的两个会话
+    // 是两个独立摘要，绝不共用一个 key（张冠李戴防线的一部分）。
+    return [state.taskId, state.chatAppQry || state.chatApp, state.moduleCode,
+      state.chatOwner, state.chatPeer, state.chatKind].join('|')
   }
 
   function sumBtnLabel() {
@@ -2455,7 +2504,9 @@
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          task: state.taskId, app: state.chatApp, module: state.moduleCode,
+          // 物理码（与 loadChatPage 同口径）：摘要必须总结正在读的那个会话。
+          task: state.taskId, app: state.chatAppQry || state.chatApp,
+          module: state.moduleCode,
           peer: state.chatPeer, owner: state.chatOwner, refresh,
         }),
       })
@@ -3096,7 +3147,8 @@
     if (!account) return '<div class="db-empty">这个账号没有可展示的数据</div>'
     const title = account.owner_name || account.owner_account
     const rows = list.map((conv) => '<tr data-act="cchatrow" data-task="' + esc(state.taskId) + '"'
-      + ' data-app="' + esc(state.chatApp) + '" data-owner="' + esc(state.chatOwner) + '"'
+      // 行自己的物理码：同中栏会话行（cconv）——代表码下混着并入码的会话。
+      + ' data-app="' + esc(conv.app_code || state.chatApp) + '" data-owner="' + esc(state.chatOwner) + '"'
       + ' data-kind="' + esc(conv.type) + '" data-module="' + esc(conv.module_code) + '"'
       + ' data-peer="' + esc(conv.peer_account) + '">'
       + '<td><span class="db-kind" data-k="' + esc(conv.type) + '">'
@@ -3255,8 +3307,11 @@
     const limit = Number(state.convLimit[midKey]) || 200
     const shown = list.slice(0, limit)
     const rows = shown.map((conv) => {
+      // 高亮按物理码：同键下 (peer,type,module) 全同的两行（跨码合并造成）
+      // 只该亮用户正在读的那一行，否则像「两行都选中」。
       const active = conv.peer_account === state.chatPeer && conv.type === state.chatKind
         && (!state.moduleCode || (conv.module_code || '') === state.moduleCode)
+        && String(conv.app_code || '') === (state.chatAppQry || state.chatApp)
       const kind = midTabOf(conv)
       const kindTag = kind === 'group' ? '<u data-k="group">群</u>'
         : kind === 'dm' ? '<u data-k="dm">信</u>' : ''
@@ -3268,7 +3323,8 @@
       const name = conv.label || conv.peer_account
       return '<button type="button" class="db-mconv' + (active ? ' active' : '') + '"'
         + ' data-act="cconv" data-task="' + esc(state.taskId) + '"'
-        + ' data-app="' + esc(state.chatApp) + '" data-owner="' + esc(state.chatOwner) + '"'
+        // 行自己的物理码：代表码键下混着并入码的会话，点行必须按物理码查消息。
+        + ' data-app="' + esc(conv.app_code || state.chatApp) + '" data-owner="' + esc(state.chatOwner) + '"'
         + ' data-kind="' + esc(conv.type) + '" data-module="' + esc(conv.module_code) + '"'
         + ' data-peer="' + esc(conv.peer_account) + '">'
         + '<span class="db-mconv-gl" data-tone="app">' + esc(firstChar(name)) + '</span>'
@@ -3958,14 +4014,20 @@
     if (index.apps.length > 0) {
       // P1 深链补全：URL 只带 peer/owner/kind 没带 app 时，从聊天索引反查所属
       // 应用与账号（设计稿 §5.3 深链不要求带 app；线索跳转同样依赖这条）。
+      // 同名 App 跨码合并后 convs[代表码] 混着并入码的会话：反查必须优先按
+      // URL 的 app（物理码）精确匹配 app_code，否则会把标题与查询配到两行。
       if (state.chatPeer && !state.chatApp) {
         for (const app of index.apps) {
-          const hit = (index.convs[app.app_code] || []).find((item) => item.peer_account === state.chatPeer
+          const pool = index.convs[app.app_code] || []
+          const base = (item) => item.peer_account === state.chatPeer
             && (!state.chatOwner || (item.owner_account || '') === state.chatOwner)
             && (!state.chatKind || item.type === state.chatKind)
-            && (!state.moduleCode || (item.module_code || '') === state.moduleCode))
+            && (!state.moduleCode || (item.module_code || '') === state.moduleCode)
+          const hit = pool.find((item) => base(item) && String(item.app_code || '') === app.app_code)
+            || pool.find(base)
           if (hit) {
             state.chatApp = app.app_code
+            state.chatAppQry = String(hit.app_code || '') || app.app_code
             state.chatOwner = hit.owner_account || ''
             state.chatKind = hit.type || state.chatKind
             if (!state.moduleCode) state.moduleCode = hit.module_code || ''
@@ -3976,9 +4038,13 @@
       // 记录表视图：带 module、没有会话、也没指定应用——含快照还原的「上次看的是某个模块」。
       const wantRecord = Boolean(state.moduleCode) && state.chatPeer === ''
       // 应用在快照里可能已被删掉（换了检材），退回消息量最大的那个。
-      const known = index.apps.some((app) => app.app_code === state.chatApp)
+      // merged_app_codes 也算「知道」：快照/URL 里的 app 可能是并入的物理码，
+      // platforms 合并后只剩代表码，不认就会把用户正在看的会话悄悄重置掉。
+      const known = index.apps.some((app) => app.app_code === state.chatApp
+        || (Array.isArray(app.merged_app_codes) && app.merged_app_codes.includes(state.chatApp)))
       if (!known && !wantRecord) {
         state.chatApp = index.apps[0].app_code
+        state.chatAppQry = state.chatApp
         state.chatOwner = ''
         state.chatPeer = ''
         state.chatKind = ''
