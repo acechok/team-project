@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { FiberState, type Context } from '@deepseek-ai/cordis'
+import { FiberState, Logger, type Context } from '@deepseek-ai/cordis'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import {
   boot,
@@ -322,6 +322,22 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
     }
     const ctx = await boot(NAME, rootConfig, readProfilePatches(NAME, profileContext, composed.profile), async (hostCtx) => {
       app.current = hostCtx
+      // Mirror every cordis warn/error to stderr, which start.cmd redirects
+      // into data/logs/server.log. The app-boot collector only retains these
+      // records for the startup-failure report and emits nothing on a healthy
+      // boot, so a plugin whose activation degrades (e.g. an agent preset
+      // mount that drops its tools) used to fail with zero trace on disk.
+      // Registered here, inside boot()'s prepare callback, it precedes
+      // mountRootInclude and therefore sees the whole plugin tree's records.
+      hostCtx.logger.exporter({
+        // LoggerLevel.WARN as a literal: the enum is a const enum and has no
+        // runtime export, so a value import would fail under tsx.
+        levels: { default: 2 },
+        export: ({ ts, name, type, args }) => {
+          const line = Logger.format({ colors: false }, { sn: 0, ts, name, type, level: 0, args })
+          process.stderr.write(`[cordis:${name}] ${type}: ${line}\n`)
+        },
+      })
       hostCtx.provide('profileContext', profileContext)
       // Before any config-tree entry mounts, so plugins resolve all launch-time
       // environment values from the same immutable launch snapshot.
