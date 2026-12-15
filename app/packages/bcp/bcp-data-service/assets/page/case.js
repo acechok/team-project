@@ -73,6 +73,21 @@
     picker: null,
     /** 本地文件上传进行中（true 时禁止关弹窗，防进度中断）。 */
     uploading: false,
+    /**
+     * 检材级媒体识别控制面（画面识别 / 视频分析 / 语音转写）。
+     * 这三 originally 在数据浏览页的聊天顶栏，v5.6.3 迁到本页「检材信息」：
+     * 它们按检材统计，与具体会话无关；放在聊天页里反而找不到，也挤占原文。
+     * 状态按 task_id 缓存，跨页用 api() 独立取，不依赖 browse.js 的内存。
+     */
+    asr: null,
+    desc: null,
+    asrTaskId: '',
+    descTaskId: '',
+    asrAt: 0,
+    mediaAt: 0,
+    asrWasRunning: false,
+    asrTimer: 0,
+    descTimer: 0,
   }
 
   const qs = (selector, root) => (root || document).querySelector(selector)
@@ -381,6 +396,236 @@
     )).join('')
   }
 
+  /* ── 检材信息页的媒体识别控制条 ─────────────────────────────────────────
+   * 图片画面识别 / 视频深度分析 / 语音转写三条控制带。原来放在数据浏览页
+   * 聊天窗口顶栏，但它们都是「按检材统计」的作业，与正在读哪一会话无关：
+   * 放到检材信息页既更容易找到，也不再挤占聊天原文的位置。
+   * 气泡上的单条「识别画面 / 分析内容」按钮仍在数据浏览页，不受影响。
+   */
+
+  /** 媒体控制条只画当前选中检材的状态；换检材后先给占位，避免闪旧数据。 */
+  function mediaBarsHtml(task) {
+    const taskId = task ? String(task.task_id || '') : ''
+    if (taskId.length === 0) return ''
+    if (state.asrTaskId !== taskId || state.descTaskId !== taskId) {
+      return '<div class="db-asr"><span class="lb">媒体识别</span>'
+        + '<em>正在读取识别状态…</em></div>'
+    }
+    return asrBarHtml() + descBarHtml('image', '画面识别')
+      + descBarHtml('video', '视频分析')
+  }
+
+  function paintMediaBars() {
+    const slot = qs('#cwMediaSlot')
+    if (slot) slot.innerHTML = mediaBarsHtml(selectedTask())
+  }
+
+  /** 语音转写条：三种形态——不可用 / 待转写 / 进行中；全部转完收成一行。 */
+  function asrBarHtml() {
+    const asr = state.asr
+    if (!asr) return ''
+    const total = Number(asr.voice_total) || 0
+    if (!asr.available) {
+      return '<div class="db-asr off"><span class="lb">语音转写</span><em>不可用 · '
+        + esc(String(asr.reason || '缺少识别组件')) + '</em></div>'
+    }
+    if (total === 0) return ''
+    const done = Math.min(total, Number(asr.voice_done) || 0)
+    const running = Boolean(asr.running)
+    const pct = Math.min(100, Math.round(done / total * 100))
+    if (!running && done >= total) {
+      return '<div class="db-asr done"><span class="lb">语音转写</span>'
+        + '<em>已全部转写 ' + fmtCount(done) + '/' + fmtCount(total)
+        + ' · 有文字 ' + fmtCount(Number(asr.voice_with_text) || 0) + '</em></div>'
+    }
+    const shown = running
+      ? Math.max(2, Math.min(100, Number(asr.percent) || pct))
+      : pct
+    const label = running
+      ? fmtCount(Number(asr.done) || 0) + '/' + fmtCount(Number(asr.total) || total) + ' · 进行中'
+      : fmtCount(done) + '/' + fmtCount(total) + ' 已转写'
+    return '<div class="db-asr' + (running ? ' run' : '') + '">'
+      + '<span class="lb">语音转写</span>'
+      + '<span class="track"><i style="width:' + shown + '%"></i></span>'
+      + '<em>' + esc(label) + '</em>'
+      + (running
+        ? '<button class="db-asr-btn" type="button" data-act="media-ctl"'
+          + ' data-kind="asr" data-action="cancel">停止</button>'
+        : '<button class="db-asr-btn go" type="button" data-act="media-ctl"'
+          + ' data-kind="asr" data-action="start">开始转写</button>')
+      + '</div>'
+  }
+
+  /**
+   * 一条批量识别控制带。start / pause / resume / cancel 的语义与引擎侧一致：
+   * 暂停是原地停，继续不重跑已完成的部分；同一检材同时只允许一条批次在跑。
+   */
+  function descBarHtml(kind, label) {
+    const desc = state.desc
+    if (!desc) return ''
+    const done = Math.min(Number(desc[kind === 'image' ? 'image_total' : 'video_total']) || 0,
+      Number(desc[kind === 'image' ? 'image_done' : 'video_done']) || 0)
+    const total = Number(desc[kind === 'image' ? 'image_total' : 'video_total']) || 0
+    if (total <= 0) return ''
+    const available = desc.available !== false
+    const reason = String(desc.reason || '')
+    const job = desc.job || {}
+    const sameKind = String(job.kind || '') === kind
+    const running = sameKind && Boolean(job.running)
+    const paused = running && Boolean(job.paused)
+    const otherBusy = Boolean(job.running) && !sameKind
+    const errors = Number(desc[kind === 'image' ? 'image_error' : 'video_error']) || 0
+    const count = fmtCount(done) + '/' + fmtCount(total)
+    // 图片批量必须有视觉模型；没有模型时给出「去哪儿配」的提示，不给一个
+    // 点了只会弹错误的死按钮。视频仍可跑音轨，只是明确标注「仅音轨」。
+    if (!available && kind === 'image') {
+      return '<div class="db-asr off"><span class="lb">' + esc(label) + '</span>'
+        + '<em>' + esc(reason || '未配置视觉模型')
+        + ' · 在「模型管理」新增视觉识别模型后可用</em></div>'
+    }
+    const pct = Math.min(100, Math.round(done / total * 100))
+    if (!running && done >= total) {
+      return '<div class="db-asr done"><span class="lb">' + esc(label) + '</span>'
+        + '<em>' + esc(label) + '已全部完成 ' + esc(count)
+        + (errors > 0 ? ' · 失败 ' + fmtCount(errors) : '') + '</em></div>'
+    }
+    let text = '开始' + label
+    let act = 'start'
+    if (paused) {
+      text = '继续'
+      act = 'resume'
+    } else if (running) {
+      text = '暂停'
+      act = 'pause'
+    }
+    const detail = String(job.detail || '').slice(0, 40)
+    let note = paused ? '已暂停' : (running && detail.length > 0 ? detail : '')
+    if (note.length === 0 && !available && kind === 'video') note = '仅音轨'
+    // 停止按钮：running 时永远在（暂停中也可见）。控制条从数据浏览页迁到
+    // 检材信息页时这份重写漏掉了它——browse.js 的同款控制带 12-14 已修
+    // （「停止」这个用户动作必须在界面上存在），这里对齐。
+    const stopBtn = running
+      ? '<button class="db-asr-btn" type="button" data-act="media-ctl"'
+        + ' data-kind="' + kind + '" data-action="cancel"'
+        + ' title="停止本批（已完成的保留，可再点开始从断点续跑）">停止</button>'
+      : ''
+    return '<div class="db-asr' + (kind === 'video' ? ' vid' : '')
+      + (running && !paused ? ' run' : '') + (paused ? ' paused' : '') + '">'
+      + '<span class="lb">' + esc(label) + '</span>'
+      + '<span class="track"><i style="width:'
+      + (running && !paused ? Math.max(2, pct) : pct) + '%"></i></span>'
+      + '<em>' + esc(count + (note.length > 0 ? ' · ' + note : '')) + '</em>'
+      + '<button class="db-asr-btn' + (otherBusy ? '' : ' go') + '" type="button"'
+      + ' data-act="media-ctl" data-kind="' + kind + '" data-action="' + act + '"'
+      + (otherBusy ? ' disabled' : '') + '>'
+      + esc(otherBusy ? '稍后' : text) + '</button>'
+      + stopBtn
+      + '</div>'
+  }
+
+  /**
+   * 拉一次检材级状态。转写和描述独立取（其中一个失败不影响另一条带）。
+   * 跑起来时 2 秒一跳，暂停/结束即停——避免每 2 秒重绘一次没变化的条。
+   */
+  async function refreshMediaState(taskId, force) {
+    if (!taskId) {
+      state.asr = null
+      state.desc = null
+      state.asrTaskId = ''
+      state.descTaskId = ''
+      state.asrWasRunning = false
+      paintMediaBars()
+      return
+    }
+    const job = (state.desc && state.desc.job) || {}
+    const shouldFetch = Boolean(force) || state.asrTaskId !== taskId || state.descTaskId !== taskId
+      || state.asrWasRunning || Boolean(job.running) || Date.now() - (state.mediaAt || 0) > 30000
+    if (!shouldFetch) {
+      paintMediaBars()
+      return
+    }
+    const [asr, desc] = await Promise.all([
+      api('transcribe', { task: taskId }, { fresh: true }).catch(() => null),
+      api('describe', { task: taskId }, { fresh: true }).catch(() => null),
+    ])
+    const wasRunning = state.asrWasRunning
+    state.asr = asr
+    state.desc = desc
+    state.asrTaskId = taskId
+    state.descTaskId = taskId
+    state.asrAt = Date.now()
+    state.mediaAt = Date.now()
+    state.asrWasRunning = Boolean(asr && asr.running)
+    paintMediaBars()
+    scheduleMediaPoll()
+    if (wasRunning && !state.asrWasRunning && asr && Number(asr.voice_with_text) > 0) {
+      toast('语音转写完成：' + fmtCount(Number(asr.voice_with_text)) + ' 条有文字')
+    }
+  }
+
+  function scheduleMediaPoll() {
+    if (state.asrTimer) {
+      window.clearTimeout(state.asrTimer)
+      state.asrTimer = 0
+    }
+    if (state.descTimer) {
+      window.clearTimeout(state.descTimer)
+      state.descTimer = 0
+    }
+    const job = (state.desc && state.desc.job) || {}
+    const running = state.asrWasRunning || Boolean(job.running)
+    if (!running) return
+    state.asrTimer = window.setTimeout(() => {
+      state.asrTimer = 0
+      // 轮询窗口内用户可能换了检材：以「此刻选中的」为准，别把旧任务的
+      // 状态写进新检材的条里（换检材后状态不匹配会显示读取占位）。
+      const current = String((selectedTask() || {}).task_id || '')
+      void refreshMediaState(current, true).catch(() => {})
+    }, 2000)
+    // descTimer 仅作生命周期占位：两个作业共用同一轮轮询，不必发两次请求。
+    state.descTimer = state.asrTimer
+  }
+
+  /** start / pause / resume / cancel；写操作后强制拉一次真实进度。 */
+  async function mediaCtl(action, kind) {
+    const task = selectedTask()
+    const taskId = task ? String(task.task_id || '') : ''
+    if (taskId.length === 0) return
+    try {
+      if (kind === 'asr') {
+        const out = await api('transcribe', {}, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ task: taskId, action: action === 'cancel' ? 'cancel' : 'start' }),
+        })
+        if (action === 'start') {
+          if (out && out.started === false && out.reason) toast(String(out.reason))
+          else if (out && out.running) toast('已开始转写，进度会显示在上方')
+        }
+      } else {
+        const out = await api('describe', {}, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ task: taskId, action, kinds: kind }),
+        })
+        if (action === 'start') {
+          if (out && out.started === false) {
+            toast(String((out && out.reason) || '识别任务没有启动（可能已经在跑）'))
+          } else {
+            toast(kind === 'video' ? '已开始分析视频，可随时暂停或停止' : '已开始画面识别，可随时暂停或停止')
+          }
+        } else if (action === 'cancel') {
+          // 受理即翻 running（bridge 侧），worker 单条收尾最长几十秒。
+          // 明确告诉用户现状，别让他以为「点了没反应」。
+          toast('已停止：正在跑的那条会收尾，已完成的保留；可随时再点开始续跑')
+        }
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error))
+    }
+    await refreshMediaState(taskId, true)
+  }
+
   function catsBody() {
     if (state.modules.length === 0) {
       return '<div class="cw-empty">该检材没有可展示的模块统计。</div>'
@@ -443,6 +688,11 @@
       + '<div class="cw-stats">' + statCards(task) + '</div>'
       + '<div class="cw-tabs">' + tabs + '</div>'
       + '<div class="cw-tabbody">' + body + '</div>'
+      + '<section class="cw-media">'
+      + '<div class="cw-media-head"><h4>媒体识别</h4>'
+      + '<span>图片画面 / 视频内容 / 语音转写，按本检材统计</span></div>'
+      + '<div id="cwMediaSlot">' + mediaBarsHtml(task) + '</div>'
+      + '</section>'
       + heatBlock()
       + '<div class="tip-strip">' + ICON.info
       + '「进入分析」打开完整数据浏览界面（模块树 / 记录表 / 聊天），在 AI 分析中可直接引用本案检材提问。</div>'
@@ -455,6 +705,9 @@
     await loadTaskDetail()
     renderSide()
     renderMain()
+    // 媒体识别状态不阻塞首绘：先画检材信息，再异步补三条控制带。
+    const task = selectedTask()
+    void refreshMediaState(task ? String(task.task_id || '') : '', false).catch(() => {})
   }
 
   /* ── 上传 ─────────────────────────────────────────────────────────────── */
@@ -1161,6 +1414,11 @@
         case 'task-delete':
           openTaskDelete()
           return
+        case 'media-ctl':
+          event.preventDefault()
+          return void mediaCtl(
+            String(action.dataset.action || 'start'),
+            String(action.dataset.kind || 'image'))
         default:
       }
     }))
