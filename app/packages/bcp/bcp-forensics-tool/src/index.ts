@@ -399,8 +399,17 @@ const ERROR_HINTS: Record<BcpError['code'], string> = {
   analysis_busy: '已有一份研判在跑：等当前会话轮次跑完再发起新的，不要并发。',
   empty_task: '该检材解析后无有效数据行：换其他检材，或确认导入是否成功后再试。',
   invalid_request: '按 message 修正参数后重试；参数名与取值以本工具的入参 schema 为准。',
+  // 文档通道（bcp_read_document）错误码族：按 message 里的自述修正即可。
+  invalid_path: 'path 必须是会话附件消息里 [File ...saved at "路径"] 中的只读路径，原样复制（含方括号内的完整字符），不要手写或凭记忆拼。',
+  file_not_found: '路径不存在或已被清理：从会话附件消息里重新复制原样路径。',
+  unsupported_type: '该后缀不在支持列表（.docx/.pdf/.pptx/.xlsx 等）：请用户换受支持格式或粘贴正文。',
+  too_large: '文档超过单文件上限：请用户拆分后分次上传。',
+  converter_unavailable: '服务端缺 markitdown 依赖，文档转换通道暂不可用：告知用户联系管理员安装，改用其它证据推进。',
+  convert_failed: '文档解析失败（常为加密/扫描件无文本层）：告知用户无法提取，请其粘贴关键段落。',
+  timeout: '文档转换超时（文件过大或格式复杂）：请用户拆分后重试；不要原样重交同一文件。',
   chain_duplicate: '同一事件链已存在：直接引用返回的已有链 id，不要重建。',
   cancelled: '任务已被取消（用户操作或超时）。如需继续，等用户确认后重新发起。',
+  clue_retired: '该线索已被废弃：引用线索库里仍然活跃的线索，或用 bcp_query_clues 重新确认现状。',
   disk_insufficient: '磁盘剩余空间不够解压+落库这一个包：告知用户需要多少、还差多少，先删除不用的检材再导入；不要反复重试同一个包。',
   internal_error: '未知内部错误：重试一次；再失败就告知用户并换其他工具推进。',
 }

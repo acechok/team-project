@@ -16,6 +16,7 @@ export const ERROR_CODES = [
   'record_not_found',
   'media_unavailable',
   'clue_not_found',
+  'clue_retired',
   'job_not_found',
   'forbidden',
   'engine_unavailable',
@@ -23,6 +24,13 @@ export const ERROR_CODES = [
   'analysis_busy',
   'empty_task',
   'invalid_request',
+  'invalid_path',
+  'file_not_found',
+  'unsupported_type',
+  'too_large',
+  'converter_unavailable',
+  'convert_failed',
+  'timeout',
   'chain_duplicate',
   'cancelled',
   'disk_insufficient',
@@ -59,7 +67,12 @@ const RECORD_REF_SCHEMA = {
 /** One persisted clue. */
 const CLUE_SCHEMA = {
   type: 'object',
-  additionalProperties: false,
+  // 引擎 `_clue_from_row` 把 extra JSON 的任意键 `d.update()` 进 clue dict
+  // （判重标记 near_dup/dup_of、锚点 anchor、修订历史 revision_history、五要素
+  // 快照等），无法穷举声明——封闭校验会把每次带 extra 附件的真实线索整条拒绝
+  // （2026-12-15 会话里 bcp_save_clue 两次 SCHEMA_REJECT 的根因）。这里放开为
+  // open object：核心键仍有类型约束，未知扩展键放行。
+  additionalProperties: true,
   properties: {
     id: { type: 'number', required: true },
     direction: { type: 'string', required: true },
@@ -196,8 +209,9 @@ export const SAVED_CLUE_OUTPUT_SCHEMA = {
         type_normalized: { type: 'string',
           description: 'What the type field normalizes to server-side.' },
         type_changed: { type: 'boolean' },
-        when_normalized: { type: 'object', additionalProperties: true,
-          description: '{raw, kind, value}: kind is instant/date/range/unspecified/unparsed/absent.' },
+        // 证据里确无时间时桥恒返 null（键不省略）——必须声明可空，否则整条拒绝。
+        when_normalized: { oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }],
+          description: '{raw, kind, value}: kind is instant/date/range/unspecified/unparsed/absent; null when the evidence carries no time.' },
         cluster_key: { type: 'string' },
         quality_flags: { type: 'array', items: { type: 'string' } },
         resolved_record_ids: { type: 'array', items: { type: 'string' } },
@@ -374,27 +388,38 @@ export const CORROBORATE_FAMILY_SCHEMA = {
   },
 } as const
 
-/** Success-or-error output for the cross-module corroboration sweep. */
+/** Success-or-error output for the cross-module corroboration sweep.
+ *
+ * 宿主 value-schema DSL 三个硬约束（2026-12-15 实测，违者整支 oneOf 判
+ * matched 0）：
+ *   1. `required` 只接受字符串数组——写在属性声明里的 `required: true` 布尔
+ *      是非法 schema，校验器把该属性当坏节点、整个对象判 "must be a lossless
+ *      JSON value"。本文件历史写法全是布尔 required，正是 10 次
+ *      SCHEMA_REJECT 的根因；本次一并迁到对象级 required 数组形态。
+ *   2. 不支持 `type: ['string','null']` 数组——可空字段用嵌套
+ *      `oneOf: [{type:'string'}, {type:'null'}]`。
+ *   3. 桥对可选项恒返 `null` 值（键不省略），所以可空字段必须声明成可空，
+ *      不能只写 `type:'string'`。 */
 export const CORROBORATE_OUTPUT_SCHEMA = {
   oneOf: [{
     type: 'object',
     additionalProperties: false,
+    required: ['keywords', 'families', 'hit_families', 'silent_families', 'note'],
     properties: {
-      keywords: { type: 'array', required: true, items: { type: 'string' } },
-      since: { type: 'string' },
-      until: { type: 'string' },
+      keywords: { type: 'array', items: { type: 'string' } },
+      since: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      until: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       families: {
         type: 'object',
         additionalProperties: true,
-        required: true,
         description: 'Family name -> {present, hits, samples, matched_keywords}. '
           + 'A present family with hits=0 is SILENT - exclusionary evidence, '
           + 'state it in the chain summary.',
       },
-      hit_families: { type: 'array', required: true, items: { type: 'string' } },
-      silent_families: { type: 'array', required: true, items: { type: 'string' },
+      hit_families: { type: 'array', items: { type: 'string' } },
+      silent_families: { type: 'array', items: { type: 'string' },
         description: 'Families present in the data but with zero hits - exclusionary evidence.' },
-      note: { type: 'string', required: true },
+      note: { type: 'string' },
     },
   }, ERROR_SCHEMA],
 } as const
@@ -573,7 +598,7 @@ export const QUERY_ROW_SCHEMA = {
     module_code: { type: 'string', required: true },
     module_label: { type: 'string', required: true },
     time: { type: 'string', required: true },
-    values: { type: 'object', additionalProperties: true, required: true },
+    values: { type: 'object', additionalProperties: true },
   },
 } as const
 
@@ -921,6 +946,7 @@ export const PIVOT_OUTPUT_SCHEMA = {
     type: 'object',
     additionalProperties: false,
     properties: {
+      task_id: { type: 'string', required: true, description: 'Package the pivot ran over.' },
       module_code: { type: 'string', required: true },
       group_by: { type: 'string', required: true, description: 'Chinese label of the group-by column.' },
       column_by: { type: 'string', description: 'Chinese label of the split dimension, when used.' },
@@ -963,10 +989,12 @@ export const ANOMALY_DETECT_OUTPUT_SCHEMA = {
     type: 'object',
     additionalProperties: false,
     properties: {
+      task_id: { type: 'string', required: true, description: 'Package the scan ran over.' },
       module_code: { type: 'string', required: true },
       method: { type: 'string', required: true, description: 'iqr | zscore | mean_shift.' },
       column: { type: 'string', required: true, description: 'Chinese label of the numeric column.' },
       numeric_rows: { type: 'number', required: true },
+      total_rows: { type: 'number', description: 'All rows in the scanned scope (numeric + non-numeric).' },
       portrait: {
         type: 'object',
         additionalProperties: false,
@@ -1016,6 +1044,7 @@ export const TIME_SERIES_OUTPUT_SCHEMA = {
     type: 'object',
     additionalProperties: false,
     properties: {
+      task_id: { type: 'string', required: true, description: 'Package the series was computed over.' },
       module_code: { type: 'string', description: 'Drilled module, null = whole task.' },
       granularity: { type: 'string', required: true, description: 'hour | day | week | month.' },
       agg: { type: 'string', required: true, description: 'count | sum | avg.' },
@@ -1030,7 +1059,7 @@ export const TIME_SERIES_OUTPUT_SCHEMA = {
           properties: {
             bucket: { type: 'string', required: true },
             count: { type: 'number', required: true },
-            value: { type: 'number', description: 'Aggregate value (sum/avg).' },
+            value: { type: 'number', description: 'Aggregate value (sum/avg); omitted for plain counts.' },
           },
         },
       },
@@ -1044,9 +1073,9 @@ export const TIME_SERIES_OUTPUT_SCHEMA = {
           slope_per_bucket: { type: 'number', required: true },
           note: { type: 'string', required: true },
         },
-        description: 'null when the series is too flat/short to claim a direction - do not invent one.',
+        description: 'Present only when the series is steep enough to claim a direction (relative slope >= 2%) - its absence means "too flat/short, do not invent one".',
       },
-      note: { type: 'string', required: true },
+      note: { type: 'string', required: true, description: 'Reading hint: a time concentration is a lead, not a conclusion - pull verbatim records via bcp_query before filing clues.' },
     },
     description: 'use to answer "when were they active / how did amounts move over time" in ONE call',
   }, ERROR_SCHEMA],
@@ -1081,7 +1110,7 @@ export const TIMELINE_OUTPUT_SCHEMA = {
       total: { type: 'number', required: true, description: 'Matching rows before the limit cut.' },
       returned: { type: 'number', required: true },
       truncated: { type: 'boolean', required: true, description: 'More rows exist - narrow with since/until/module_codes/keyword.' },
-      module_breakdown: { type: 'object', additionalProperties: true, required: true, description: 'Per-module event counts; zero-count modules are SILENT sources - exclusionary evidence, state them in the report.' },
+      module_breakdown: { type: 'object', additionalProperties: true, description: 'Per-module event counts; zero-count modules are SILENT sources - exclusionary evidence, state them in the report.' },
       events: {
         type: 'array',
         required: true,

@@ -295,6 +295,150 @@ _BRIEF_CACHE: dict = {}
 _BRIEF_LOCK = threading.Lock()
 
 
+# ---------------------------------------------------------------------------
+# 重分析操作的磁盘缓存 + 计算单飞（多用户部署稳定性，2026-12-15）
+#
+# 背景：termMine（~130s）/networkMining（~23s）是纯算力重操作，内存缓存
+# `_cached` 让重复调用秒回，但两个场景仍会全量重算：
+#   1) 服务/桥重启 → 内存缓存清零，20 个用户回来同时点工具 = 并发冷算风暴
+#      （GIL 争抢让每个都更慢，30s 期限内双双报错）；
+#   2) 同一案件多个用户**同时**首调 → `_cached` 无计算去重，各自起线程各算
+#      一遍，白烧 CPU 且互相拖慢。
+# 解决：① 重操作结果落盘（原子写，按 `_signature` 校验，重导入自动失配重算，
+#   重启后磁盘缓存原样可用）；② single-flight：同 key 并发调用只算一次，
+#   等待者挂起等首个线程的结果。
+# ---------------------------------------------------------------------------
+_DISK_CACHE_DIR = Path(os.getenv("BCP_WORK_DIR", "workspace")) / "opcache"
+_DISK_CACHE_VERSION = "v1"
+# single-flight 登记表：key -> threading.Event（首个完成者 set）；等待者用它
+# 等结果。登记表本身用单独的锁保护，事件等待在锁外。
+_SFLIGHT_LOCK = threading.Lock()
+_SFLIGHT: dict = {}
+
+
+def _disk_cache_path(key: str) -> Path:
+    """Cache file path for one op key (safe filename: hex digest)."""
+    import hashlib
+    h = hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()
+    return _DISK_CACHE_DIR / f"{_DISK_CACHE_VERSION}_{h}.json"
+
+
+def _json_norm(value):
+    """Recursively turn tuples into lists so a stored signature compares equal.
+
+    `_signature` 返回嵌套 tuple（(task, (mtime_ns, size), vers)），JSON 序列化把
+    每层 tuple 都变 list——浅层 `list(sig)` 转换漏掉内层，导致磁盘缓存恒 miss
+    （2026-12-15 e2e 实测：文件写成功、载回恒失配、每次都全量重算）。读取侧
+    用递归归一化后的双方再比较。
+    """
+    if isinstance(value, (list, tuple)):
+        return [_json_norm(item) for item in value]
+    return value
+
+
+def _disk_cache_load(key: str, sig: tuple):
+    """Load one disk-cached op result; None on any mismatch/failure.
+
+    签名存进文件：库文件 mtime/size/版本号任一变化 → 失配 → 返回 None 重算。
+    任何 IO/解析异常一律当 miss（宁可重算，不可用旧数据）。
+    """
+    import json as _json
+    path = _disk_cache_path(key)
+    try:
+        raw = path.read_bytes()
+        doc = _json.loads(raw.decode("utf-8"))
+        if doc.get("version") != _DISK_CACHE_VERSION or _json_norm(doc.get("sig")) != _json_norm(sig):
+            return None
+        return doc.get("value")
+    except Exception:
+        return None
+
+
+def _disk_cache_store(key: str, sig: tuple, value) -> None:
+    """Persist one op result atomically (tmp file + os.replace)."""
+    import json as _json
+    path = _disk_cache_path(key)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {"version": _DISK_CACHE_VERSION, "sig": list(sig),
+               "key": key[:120], "value": value}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(_json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as exc:
+        logger.debug("opcache store failed for %s: %s", key[:80], exc)
+
+
+def _single_flight(key: str, build):
+    """Run `build` once per key even under concurrent callers.
+
+    首个调用者登记 Event 并执行 build；并发到达的等待者在锁外等 Event，
+    然后从缓存（内存→磁盘）取结果。等待超时（2×build 最长预期）则自行计算
+    兜底，绝不因单飞机制而失败。
+    """
+    with _SFLIGHT_LOCK:
+        ev = _SFLIGHT.get(key)
+        if ev is None:
+            ev = threading.Event()
+            _SFLIGHT[key] = ev
+            owner = True
+        else:
+            owner = False
+    if owner:
+        try:
+            return build()
+        finally:
+            with _SFLIGHT_LOCK:
+                _SFLIGHT.pop(key, None)
+            ev.set()
+    # 等待者：挂起等首个计算完成（最长 6 分钟，termMine 大库上限的两倍）。
+    ev.wait(timeout=360)
+    return None  # 等待结束后由调用方重查缓存
+
+
+def _cached_heavy(task_ids, key: str, build):
+    """Three-tier memoize for heavy ops: memory → disk → build (once per key).
+
+    内存/磁盘都 miss 时经 single-flight 进 build；等待者在 build 完成后重查
+    内存缓存命中。build 结果写内存 + 磁盘。签名沿用 `_cached` 的定向失效口径
+    （termMine/networkMining 的 key 不在 `_DATA_KEY_SCOPES`，走 `_signature`）。
+    """
+    try:
+        sig = _signature(task_ids)
+    except Exception:
+        sig = _signature(task_ids)
+    # 1) 内存缓存
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            _CACHE[key] = _CACHE.pop(key)
+            return hit[1]
+    # 2) 磁盘缓存
+    disk = _disk_cache_load(key, sig)
+    if disk is not None:
+        with _CACHE_LOCK:
+            if len(_CACHE) >= _CACHE_CAP:
+                _CACHE.pop(next(iter(_CACHE)), None)
+            _CACHE[key] = (sig, disk)
+        return disk
+    # 3) 计算（single-flight：并发同 key 只算一次）
+    result = _single_flight(key, build)
+    if result is None:
+        # 本线程是等待者：build 已由首个线程完成，重查内存缓存。
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+        # 兜底：Event 已 set 但内存没有（被 LRU 挤出等罕见情形）→ 自己算。
+        result = build()
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_CAP:
+            _CACHE.pop(next(iter(_CACHE)), None)
+        _CACHE[key] = (sig, result)
+    _disk_cache_store(key, sig, result)
+    return result
+
+
 def _store(task_id: str):
     """The task's long-lived `RecordStore`, created on first use.
 
@@ -641,6 +785,36 @@ def _prepare_cancelled(run_tag: str) -> bool:
         return False
     with _PREPARE_LOCK:
         return run_tag in _PREPARE_CANCEL
+
+
+def _warmup_heavy_ops(task_id: str) -> None:
+    """Pre-compute heavy analysis reads for one task in a background thread.
+
+    导入完成即预热：termMine/networkMining 首调是 23~130s 的纯算力，用户点击
+    时撞 30s 期限必报一次错。放到导入后台线程算完写内存+磁盘缓存，用户/模型
+    第一次点就是缓存命中（秒回）。多用户部署下同一案件的第一个查看者就把缓存
+    建好，其余 19 人共享。
+
+    失败永不抛：预热是增强通道，任何异常只记日志。BCP_WARMUP_AUTO=0 可关
+    （不想在导入后占用 CPU 的部署）。
+    """
+    def _run():
+        for name, key, build in (
+            ("termMine", "termMine:" + task_id + ":" +
+             json.dumps([None, None, None, None, None], sort_keys=True),
+             lambda: _op_term_mine({"taskId": task_id})),
+            ("networkMining", "networkMining:" + task_id,
+             lambda: _op_network_mining({"taskId": task_id})),
+        ):
+            try:
+                t0 = time.monotonic()
+                _cached_heavy([task_id], key, build)
+                logger.info("warmup %s for %s done in %.1fs",
+                            name, task_id, time.monotonic() - t0)
+            except Exception as exc:  # noqa: BLE001 - 预热失败不影响导入
+                logger.warning("warmup %s for %s failed: %s", name, task_id, exc)
+    thread = threading.Thread(target=_run, name=f"warmup-{task_id}", daemon=True)
+    thread.start()
 
 
 def _op_prepare_cancel(req: dict) -> dict:
@@ -9178,6 +9352,13 @@ async def _op_prepare(req: dict) -> dict:
             _desc_ctl(task_id, "start", "image", 0)
         except Exception as exc:  # noqa: BLE001
             logger.warning("auto vision start failed for %s: %s", task_id, exc)
+    # 重分析预热（termMine/networkMining 落盘缓存）：导入后台线程先算好，用户
+    # 第一次点工具就是秒回。BCP_WARMUP_AUTO=0 可关。
+    if os.getenv("BCP_WARMUP_AUTO", "1") != "0":
+        try:
+            _warmup_heavy_ops(task_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("warmup launch failed for %s: %s", task_id, exc)
     modules = await asyncio.to_thread(_list_modules, task_id)
     return {
         "task_id": task_id,
@@ -9459,7 +9640,7 @@ async def _handle(req: dict) -> None:
                                    ("min_len", "max_len", "top", "min_docs", "module_code")],
                                   sort_keys=True))
             result = await asyncio.to_thread(
-                lambda: _cached([_tm_task], _tm_key, lambda: _op_term_mine(req)))
+                lambda: _cached_heavy([_tm_task], _tm_key, lambda: _op_term_mine(req)))
         elif op == "anomalyScan":
             result = await asyncio.to_thread(_op_anomaly_scan, req)
         elif op == "groupSenders":
@@ -9473,8 +9654,8 @@ async def _handle(req: dict) -> None:
             # 缓存：同检材重复调用第二次秒回（handler 只读 taskId，无需参数签名）。
             _nm_task = str(req.get("taskId") or "")
             result = await asyncio.to_thread(
-                lambda: _cached([_nm_task], "networkMining:" + _nm_task,
-                                lambda: _op_network_mining(req)))
+                lambda: _cached_heavy([_nm_task], "networkMining:" + _nm_task,
+                                      lambda: _op_network_mining(req)))
         elif op == "exportReport":
             result = await asyncio.to_thread(_op_export_report, req)
         elif op == "reportPath":

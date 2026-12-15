@@ -303,9 +303,19 @@ const STATUS_BY_CODE: Record<BcpErrorCode, number> = {
   record_not_found: 404,
   media_unavailable: 404,
   clue_not_found: 404,
+  clue_retired: 410,
   job_not_found: 404,
   forbidden: 403,
   invalid_request: 400,
+  // 文档通道（bcp_read_document）的路径/类型/大小/转换器/超时族：都是调用方
+  // 可以纠正的请求侧问题，统一 400（too_large 用 413 更语义化）。
+  invalid_path: 400,
+  file_not_found: 404,
+  unsupported_type: 400,
+  too_large: 413,
+  converter_unavailable: 503,
+  convert_failed: 400,
+  timeout: 504,
   chain_duplicate: 409,
   analysis_busy: 409,
   empty_task: 400,
@@ -1292,8 +1302,9 @@ function recordImportFailure(failure: ImportFailure): void {
 
 // ── 浏览器上传本地 BCP 包（multipart → 证据目录 → prepare）─────────────────
 
-/** Upload ceiling: evidence zips run hundreds of MB; 4 GB covers the rest. */
-const MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+/** Upload ceiling: evidence zips run hundreds of MB; 20 GB covers oversized
+ *  media-heavy packages (intranet LAN upload, server-side spool to disk). */
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024 * 1024
 
 /** Legal evidence package names: .zip / .bcp / .tar at the tail. */
 const UPLOAD_SUFFIX_RE = /\.(?:zip|bcp|tar)$/iu

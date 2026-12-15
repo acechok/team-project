@@ -81,6 +81,8 @@ export type BcpErrorCode =
   /** 检材引用了媒体但包内没有落地文件：内容未随检材提供，不等于不存在。 */
   | 'media_unavailable'
   | 'clue_not_found'
+  /** 线索已废弃（retireClue 后引用它）：内容在库但不再参与研判。 */
+  | 'clue_retired'
   | 'job_not_found'
   | 'forbidden'
   | 'engine_unavailable'
@@ -88,6 +90,14 @@ export type BcpErrorCode =
   | 'analysis_busy'
   | 'empty_task'
   | 'invalid_request'
+  /** 文档通道（bcp_read_document）：路径为空/非法。 */
+  | 'invalid_path'
+  | 'file_not_found'
+  | 'unsupported_type'
+  | 'too_large'
+  | 'converter_unavailable'
+  | 'convert_failed'
+  | 'timeout'
   | 'chain_duplicate'
   | 'cancelled'
   /** 磁盘剩余空间装不下这个包（P0-8 导入前预检）。可操作：先删检材/清缓存。 */
@@ -808,6 +818,15 @@ export interface ClueRecord {
   missing_elements?: string[]
   /** 事实/推断（入库口推导）：FACT=有原文锚点；INFERENCE=无锚推断（待核查观察）。 */
   claim_type?: string
+  /**
+   * 引擎 `_clue_from_row` 把 extra JSON 的任意键 `d.update()` 进线索 dict
+   * （判重标记 near_dup、锚点 anchor、修订历史 revision_history 等，且随
+   * 业务演进新增）——索引签名声明这一事实，让工具层 open-object 校验
+   * （`additionalProperties: true` → `& Record<string, JsonValue>`）能接住
+   * 真实返回。`any` 而非 JsonValue：线索 extra 里出现过非法 JSON 值的兜底
+   * 路径（`json.loads` 异常吞掉后整段丢弃），这里只保证 TS 结构兼容。
+   */
+  [extraKey: string]: any
 }
 
 /** Query over one task's clue library. */
