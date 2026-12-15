@@ -100,6 +100,25 @@ interface Pending {
 }
 
 /**
+ * Consecutive reply timeouts tolerated before the client declares the bridge
+ * wedged and kills it so the owner respawns. One timeout is a legitimate slow
+ * operation (a heavy sweep can exceed the deadline); a second one back-to-back
+ * with no successful reply in between means the bridge is not answering any
+ * frame — the exact state that used to wedge every tool in every conversation
+ * until the whole service was restarted. The child is terminated, pending
+ * calls fail with `engine_unavailable` (which the owner's respawn path already
+ * handles), and the next `ensureEngine` starts a fresh bridge.
+ */
+const WEDGE_THRESHOLD = 2
+
+/**
+ * Probe deadline when testing a suspected-wedged bridge. Short by design: the
+ * probe only decides whether to kill the child, and a bridge that cannot ping
+ * back within it is beyond saving.
+ */
+const PROBE_TIMEOUT_MS = 8000
+
+/**
  * The `ctx.subprocess`-backed engine client. Not exported for direct
  * construction; obtain one from {@link createSubprocessEngine}.
  */
@@ -120,6 +139,14 @@ class SubprocessEngineClient implements EngineClient {
    * what lets the owner respawn.
    */
   private dead = false
+  /**
+   * Consecutive reply timeouts with no successful reply in between. Reset on
+   * every answered frame; at {@link WEDGE_THRESHOLD} the watchdog terminates
+   * the child (see {@link onReplyTimeout}).
+   */
+  private timeouts = 0
+  /** Guards the watchdog: one wedge-kill at a time, never double-terminate. */
+  private wedging = false
 
   constructor(handle: SubprocessHandle, requestTimeoutMs: number) {
     this.handle = handle
@@ -169,6 +196,11 @@ class SubprocessEngineClient implements EngineClient {
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.settle(id, new EngineError({ code: 'engine_protocol_error', message: `BCP engine did not answer ${request.op} in time.` }))
+        // The reply deadline just burned with nothing answered: feed the
+        // watchdog. It may kill the child when timeouts stack up, which turns
+        // a permanently wedged bridge into a transient engine_unavailable the
+        // owner respawns on the very next call.
+        void this.onReplyTimeout()
       }, timeoutMs ?? this.requestTimeoutMs)
       const entry: Pending = { resolve, reject, timer }
       if (signal !== undefined) {
@@ -238,8 +270,48 @@ class SubprocessEngineClient implements EngineClient {
     const entry = this.pending.get(response.id)
     if (entry === undefined) return
     this.clear(entry, response.id)
+    // An answered frame proves the bridge's event loop is running and frames
+    // are flowing: the watchdog streak resets.
+    this.timeouts = 0
     if (response.ok) entry.resolve(response.result)
     else entry.reject(new EngineError(response.error ?? { code: 'engine_protocol_error', message: 'The BCP engine reported an unspecified failure.' }))
+  }
+
+  /**
+   * Watchdog: called once per burned reply deadline. When consecutive timeouts
+   * reach the threshold the bridge is declared wedged and terminated. A wedged
+   * bridge used to stay wedged until the service restarted — every tool in
+   * every conversation kept timing out because the child never answered
+   * anything again. Killing it converts that into `engine_unavailable`, which
+   * `ensureEngine` already treats as "respawn".
+   */
+  private async onReplyTimeout(): Promise<void> {
+    this.timeouts += 1
+    if (this.timeouts < WEDGE_THRESHOLD || this.disposed || this.dead || this.wedging) return
+    this.wedging = true
+    // Probe first: one short ping distinguishes "slow bridge" (answers, the
+    // timeouts were long operations) from "wedged bridge" (silent). Killing a
+    // live bridge would abort in-flight long operations for no gain.
+    let alive = false
+    try {
+      await this.request({ op: 'ping' }, undefined, PROBE_TIMEOUT_MS)
+      alive = true
+    } catch {
+      alive = false
+    }
+    this.wedging = false
+    if (alive || this.disposed || this.dead) return
+    console.warn('[bcp] engine watchdog: %d consecutive reply timeouts and the ping probe also failed — terminating the wedged bridge; the next request will respawn it.', this.timeouts)
+    this.dead = true
+    this.failAll(new EngineError({
+      code: 'engine_unavailable',
+      message: 'The BCP engine stopped answering (watchdog); it will be restarted on the next request.',
+    }))
+    try {
+      this.handle.terminate()
+    } catch {
+      // Already gone between the dead check and here: nothing to do.
+    }
   }
 
   private settle(id: number, error: Error): void {

@@ -105,6 +105,23 @@ export interface Config {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000
+
+/**
+ * Deployment override for the per-request reply deadline (patch.yml has no
+ * key for it): set `BCP_REQUEST_TIMEOUT_MS` in the rendered environment — the
+ * server's own process environment counts — and slow cold boots or loaded
+ * machines get a longer window without editing the package. Invalid values
+ * keep the 30 s default rather than sabotaging the launch.
+ */
+function resolveRequestTimeoutMs(): number {
+  const raw = process.env['BCP_REQUEST_TIMEOUT_MS']
+  if (raw === undefined || raw.trim().length === 0) return DEFAULT_REQUEST_TIMEOUT_MS
+  const value = Number(raw)
+  // Same validation bounds as the config schema (1 s .. 10 min).
+  return Number.isFinite(value) && value >= 1000 && value <= 600000
+    ? Math.floor(value)
+    : DEFAULT_REQUEST_TIMEOUT_MS
+}
 const DEFAULT_PREPARE_TIMEOUT_MS = 1_800_000
 
 /** P0-5b：超时后那条 `prepareCancel` 自己的答复上限。它只置一个标志位，
@@ -599,7 +616,7 @@ function resolveLaunch(config: Config, profile?: ModelProfile, vision?: ModelPro
         ...(profile.timeout === undefined ? {} : { LLM_TIMEOUT: String(profile.timeout) }),
       }),
     },
-    requestTimeoutMs: config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    requestTimeoutMs: config.requestTimeoutMs ?? resolveRequestTimeoutMs(),
     prepareTimeoutMs: config.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS,
     graceMs: config.graceMs ?? DEFAULT_GRACE_MS,
     captureBytes: config.captureBytes ?? DEFAULT_CAPTURE_BYTES,
