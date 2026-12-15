@@ -131,8 +131,8 @@
     /**
      * 语音转写状态（`GET /bcp/api/transcribe`）。
      *
-     * 转写是检材级的批处理，跑在引擎侧后台线程：这里只保存最近一次快照，
-     * 运行中每 2.5 秒拉一次。null = 还没问过（或该检材没有语音）。
+     * 控制条已迁到案件工作台（case.js）；本页保留这个快照只为一个副作用：
+     * 识别「刚跑完」的时刻，重载当前页消息把新出的文字填进语音气泡。
      */
     asr: null,
     asrTimer: 0,
@@ -161,8 +161,8 @@
     /**
      * 图片/视频分析状态（`GET /bcp/api/describe`）。
      *
-     * 视频分析条要用它算进度：`video_total` 含未落盘的视频，`video_done` 是
-     * 已经有文字（音轨或画面）的条数。
+     * 控制条已迁到案件工作台（case.js）；本页只在单条识别后 force 拉一次，
+     * 让检材级完成度保持最新（无渲染，数据仅存档）。
      */
     desc: null,
     descTaskId: '',
@@ -1117,23 +1117,11 @@
         renderMain()
         return void loadPage()
       }
-      if (act === 'asr-start') {
-        return void startAsr(false)
-      }
-      if (act === 'asr-cancel') {
-        return void startAsr(true)
-      }
       if (act === 'describe') {
         // 按钮在 <a>/<video> 旁边，别让点击冒泡到媒体的默认行为上。
         event.preventDefault()
         event.stopPropagation()
         return void describeOne(action)
-      }
-      if (act === 'desc-ctl') {
-        event.preventDefault()
-        return void descCtl(
-          String(action.getAttribute('data-action') || 'start'),
-          String(action.getAttribute('data-kind') || 'image'))
       }
       if (act === 'more') {
         // 任务级「展开其余 N 个模块」语义固定为露出全部隐藏模块：showAll 只对
@@ -2129,12 +2117,10 @@
       void ensureChatIndex(taskId).then(() => { renderTree(); renderMain() })
     }
     await loadChatPage(Math.max(1, Number(startPage) || 1), jumpId || '')
-    // 语音转写条跟着会话一起出现：同一检材内切换会话不会重复请求。
+    // 转写状态跟着会话一起拉：跑完时要靠它的副作用重载消息页拿文字。
     refreshAsr().catch(() => {})
     // 媒体可用性摘要（检材级统计，30 秒内复用上次结果）。
     refreshMediaCoverage().catch(() => {})
-    // 视频分析条同理（检材级统计，30 秒内复用上次结果）。
-    refreshDesc().catch(() => {})
   }
 
   /** 取会话的一页消息（默认每页 100 条，`?limit=` 可覆盖；时间正序）。 */
@@ -2331,7 +2317,7 @@
       + '<div class="db-chat-chips" id="dbMediaSlot">' + mediaCoverageHtml() + '</div>'
       // 检材级识别控制带（语音/画面/视频）已迁到案件信息页「检材信息」区。
       // 聊天页只保留气泡级的单条「识别画面 / 分析内容」按钮，不再挤占原文顶栏；
-      // paintAsr/paintVid 因插槽不存在自然变为空操作，转写完成后的重载仍保留。
+      // 转写完成后的消息重载（refreshAsr 副作用）仍保留在本页。
       + '</div>'
       + '</div>'
       // P1 媒体 Tab：全部/图片/语音/视频/文件/转账，计数来自物化列与按需缓存。
@@ -2540,68 +2526,30 @@
     paintMediaCoverage()
   }
 
-  /* ── 语音转写 ─────────────────────────────────────────────────────────── */
-
-  /**
-   * 聊天窗口顶部的语音转写条。
-   *
-   * 只在「这份检材确实有语音」时出现：没有语音的检材不该多一条工具条。
-   * 三种形态——不可用（缺组件，写明原因）/ 待转写（带条数）/ 进行中（带百分比
-   * 和停止）；全部转完就收成一行简短状态，不再占视觉重量。
+  /* ── 语音转写 / 批量识别（检材级控制条）────────────────────────────────
+   * 三条控制带（语音转写/画面识别/视频分析）已迁到案件工作台（case.js 检材
+   * 信息区）——它们都是「按检材统计」的作业，与正在读哪一会话无关。这里只
+   * 保留两类活职责：
+   * ① 转写状态轮询（refreshAsr）：跑完的那一刻重载当前页消息，让文字立刻
+   *    出现在气泡里——case.js 不知道消息区，这个副作用只能留在本页。
+   * ② 单条识别后的进度刷新（describeOne → refreshDesc）：单条分析会改变
+   *    检材级完成度，把案件工作台的进度条带到真实值（force 端点同一份状态）。
+   * 原 controlling 条的渲染/启停代码（asrBarHtml/descBarHtml/vidBarHtml/
+   * paintAsr/paintVid/startAsr/descCtl 及其 data-act 分支）已删：它们的
+   * 挂载点 #dbAsrSlot/#dbVidSlot 随控制带迁走而不复存在，留着只会被误改。
    */
-  function asrBarHtml() {
-    const asr = state.asr
-    if (!asr) return ''
-    const total = Number(asr.voice_total) || 0
-    if (!asr.available) {
-      // 部署缺 ASR 组件时也要说话：否则用户只会觉得「点了没反应」。
-      return '<div class="db-asr off">语音转写不可用 · ' + esc(String(asr.reason || '缺少识别组件')) + '</div>'
-    }
-    if (total === 0) return ''
-    const done = Number(asr.voice_done) || 0
-    const running = Boolean(asr.running)
-    const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0
-    if (!running && done >= total) {
-      return '<div class="db-asr done">语音已全部转写'
-        + '<em>' + fmtNum(done) + '/' + fmtNum(total)
-        + ' · 有文字 ' + fmtNum(Number(asr.voice_with_text) || 0) + '</em></div>'
-    }
-    const shown = running
-      ? Math.max(2, Math.min(100, Number(asr.percent) || pct))
-      : Math.max(0, pct)
-    const label = running
-      ? fmtNum(Number(asr.done) || 0) + '/' + fmtNum(Number(asr.total) || total) + ' · 进行中'
-      : fmtNum(done) + '/' + fmtNum(total) + ' 已转写'
-    return '<div class="db-asr' + (running ? ' run' : '') + '">'
-      + '<span class="lb">语音转写</span>'
-      + '<span class="track"><i style="width:' + shown + '%"></i></span>'
-      + '<em>' + esc(label) + '</em>'
-      + (running
-        ? '<button class="db-asr-btn" type="button" data-act="asr-cancel">停止</button>'
-        : '<button class="db-asr-btn go" type="button" data-act="asr-start">开始转写</button>')
-      + '</div>'
-  }
-
-  function paintAsr() {
-    const slot = qs('#dbAsrSlot')
-    if (slot) slot.innerHTML = asrBarHtml()
-  }
 
   /** 拉一次转写状态。跑完的那一刻顺带重载当前页消息，让文字立刻出现。 */
   async function refreshAsr() {
     if (state.taskId.length === 0) {
       state.asr = null
-      paintAsr()
       return
     }
     // 转写状态是检材级的：同一个检材内反复切会话不必每次都问服务端，
     // 除非正在跑（要看进度）或距上次已过 30 秒。
     const shouldFetch = state.asrTaskId !== state.taskId || state.asrWasRunning
       || Date.now() - (state.asrAt || 0) > 30000
-    if (!shouldFetch) {
-      paintAsr()
-      return
-    }
+    if (!shouldFetch) return
     let next = null
     try {
       next = await api('transcribe', { task: state.taskId }, { fresh: true })
@@ -2614,7 +2562,6 @@
     state.asrTaskId = state.taskId
     state.asrAt = Date.now()
     state.asrWasRunning = Boolean(next && next.running)
-    paintAsr()
     scheduleAsr()
     if (wasRunning && !state.asrWasRunning) {
       // 转写刚结束：重载这一页，把新出的文字填进语音气泡。
@@ -2638,127 +2585,19 @@
     }, 2500)
   }
 
-  async function startAsr(cancel) {
-    if (state.taskId.length === 0) return
-    try {
-      const out = await api('transcribe', {}, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ task: state.taskId, action: cancel ? 'cancel' : 'start' }),
-      })
-      state.asr = out
-      state.asrWasRunning = Boolean(out && out.running)
-      paintAsr()
-      scheduleAsr()
-      if (!cancel && out && !out.running && out.reason) toast(String(out.reason))
-      else if (!cancel && out && out.running) toast('已开始转写，进度会显示在上方')
-    } catch (error) {
-      toast(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  /* ── 视频深度分析（音轨转写 + 抽帧画面）──────────────────────────────── */
-
   /**
-   * 聊天窗口顶部的视频分析条。
+   * 拉一次视频/图片分析的检材级状态（无界面渲染）。
    *
-   * 为什么需要它：采集包里的视频消息大量只引用了封面缩略图（`*.video_thum`），
-   * 真视频文件在包里但没有任何消息指向它——气泡上的「分析内容」按钮根本盖不全。
-   * 这一条按检材统计全部视频，一批 3 条地往下推。
-   *
-   * 没有视觉模型时仍可用：音轨转写是本地做的，界面会写明「仅音轨」。
+   * 控制条已迁到案件工作台（case.js），本页只保留数据职责：单条识别
+   * （describeOne）完成后调用它，把「这条已识别」反映到检材级完成度里，
+   * 用户切回案件工作台时看到的就是真实进度。30 秒内不重复问，除非强制。
    */
-  /**
-   * 一条「批量识别」控制条。图片和视频各一条，共用同一套渲染。
-   *
-   * 为什么要有控制条而不是一个按钮：一个 17.5GB 的包有近万张图，6 路并发也
-   * 要跑一小时。跑起来之后用户得能看到还剩多少、能停下来、能接着跑——否则
-   * 只能干等或者反复点（旧实现一次请求只推 20 张，还要担心 180 秒超时）。
-   *
-   * 同一个检材同时只允许一个批次在跑（引擎侧按 task 单队列），所以另一条
-   * 在跑时本条的按钮要禁用，否则点了只会得到「已经在跑」。
-   * @param kind - image | video
-   * @param label - 条上的名字。
-   * @param done - 已处理条数。
-   * @param total - 总条数。
-   * @returns 控制条 HTML；没有这类媒体时为空串。
-   */
-  function descBarHtml(kind, label, done, total) {
-    const job = (state.desc && state.desc.job) || {}
-    const sameKind = String(job.kind || '') === kind
-    const running = sameKind && Boolean(job.running)
-    const paused = running && Boolean(job.paused)
-    const otherBusy = Boolean(job.running) && !sameKind
-    const count = fmtNum(done) + '/' + fmtNum(total)
-    const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0
-    // scanning 静默期（收集队列，total 还是 0）也要渲染：之前直接 return ''，
-    // 视频批在解压/扫描阶段（可达数十秒）界面上什么都没有，用户只觉得
-    // 「点了没反应」，还没有任何停止入口——「视频停止后图片用不了」的一环。
-    const scanning = running && total <= 0
-    if (!running && total > 0 && done >= total) {
-      return '<div class="db-asr done">' + esc(label) + '已全部完成<em>' + esc(count) + '</em></div>'
-    }
-    if (!running && total <= 0) return ''
-    let text = '开始' + label
-    let act = 'start'
-    if (paused) {
-      text = '继续'
-      act = 'resume'
-    } else if (running) {
-      text = '暂停'
-      act = 'pause'
-    }
-    const detail = String(job.detail || '').slice(0, 40)
-    const note = scanning ? '正在收集队列…' : (paused ? '已暂停' : (running && detail.length > 0 ? detail : ''))
-    // 停止按钮：running 时永远在（暂停中也可见）。之前只有开始/暂停/继续，
-    // cancel 动作前端根本没发过——「停止」这个用户动作在界面上不存在。
-    const stopBtn = running
-      ? '<button class="db-asr-btn" type="button" data-act="desc-ctl"'
-        + ' data-action="cancel" data-kind="' + kind + '" title="停止本批（已完成的保留，可再点开始从断点续跑）">停止</button>'
-      : ''
-    return '<div class="db-asr' + (kind === 'video' ? ' vid' : '')
-      + (running && !paused ? ' run' : '') + (paused ? ' paused' : '') + '">'
-      + '<span class="lb">' + esc(label) + '</span>'
-      + '<span class="track"><i style="width:' + (running && !paused ? Math.max(2, pct) : pct) + '%"></i></span>'
-      + '<em>' + esc(count + (note.length > 0 ? ' · ' + note : '')) + '</em>'
-      + '<button class="db-asr-btn' + (otherBusy ? '' : ' go') + '" type="button" data-act="desc-ctl"'
-      + ' data-action="' + act + '" data-kind="' + kind + '"'
-      + (otherBusy ? ' disabled' : '') + '>'
-      + esc(otherBusy ? '稍后' : text) + '</button>'
-      + stopBtn
-      + '</div>'
-  }
-
-  /**
-   * 检材级的两条批量控制条：图片画面识别 + 视频深度分析。
-   *
-   * 视频条存在的原因：采集包里的视频消息大量只引用了封面缩略图
-   * （`*.video_thum`），真视频文件在包里但没有任何消息指向它——气泡上的
-   * 「分析内容」按钮根本盖不全，只能按检材统计。
-   */
-  function vidBarHtml() {
-    const desc = state.desc
-    if (!desc) return ''
-    return descBarHtml('image', '画面识别',
-      Number(desc.image_done) || 0, Number(desc.image_total) || 0)
-      + descBarHtml('video', '视频分析',
-        Number(desc.video_done) || 0, Number(desc.video_total) || 0)
-  }
-
-  function paintVid() {
-    const slot = qs('#dbVidSlot')
-    if (slot) slot.innerHTML = vidBarHtml()
-  }
-
-  /** 拉一次视频/图片分析状态。30 秒内不重复问，除非强制。 */
   async function refreshDesc(force) {
     if (state.taskId.length === 0) {
       state.desc = null
-      paintVid()
       return
     }
     if (!force && state.descTaskId === state.taskId && Date.now() - (state.descAt || 0) < 30000) {
-      paintVid()
       return
     }
     let next = null
@@ -2770,64 +2609,6 @@
     state.desc = next
     state.descTaskId = state.taskId
     state.descAt = Date.now()
-    paintVid()
-    scheduleDescPoll()
-  }
-
-  /**
-   * 批量任务在跑时每 2 秒自动拉一次进度，跑完/暂停即停。
-   *
-   * 为什么是轮询而不是 SSE/WebSocket：这是一次几十秒到一小时的批量作业，
-   * 2 秒的粒度足够，且不需要在引擎侧再开一条长连接（那个桥接协议只有
-   * 请求-响应）。暂停时也要停轮询——不然界面会每 2 秒闪一次没意义的重绘。
-   */
-  function scheduleDescPoll() {
-    if (state.descTimer) {
-      clearTimeout(state.descTimer)
-      state.descTimer = 0
-    }
-    const job = (state.desc && state.desc.job) || {}
-    if (!job.running) return
-    state.descTimer = setTimeout(() => { refreshDesc(true).catch(() => {}) }, 2000)
-  }
-
-  /**
-   * 驱动批量识别任务：start / pause / resume / cancel。
-   *
-   * 请求立即返回——引擎侧另起一个后台线程跑队列，进度靠 scheduleDescPoll
-   * 轮询。暂停是「原地停」：线程还活着、队列位置不丢，继续时接着跑，
-   * 不会把已经识别过的再扫一遍。
-   * @param action - start | pause | resume | cancel
-   * @param kind - image | video
-   */
-  async function descCtl(action, kind) {
-    if (state.taskId.length === 0) return
-    try {
-      const out = await api('describe', {}, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ task: state.taskId, action, kinds: kind }),
-      })
-      if (action === 'start') {
-        if (out && out.started === false) {
-          const why = String((out && out.reason) || '').trim()
-          toast(why.length > 0 ? why : '识别任务没有启动（可能已经在跑）')
-        } else {
-          toast(kind === 'video'
-            ? '已开始分析视频，可随时暂停或停止'
-            : '已开始画面识别，可随时暂停或停止')
-        }
-      } else if (action === 'cancel') {
-        // 受理即翻 running（bridge 侧），但 worker 单条收尾最长还要几十秒。
-        // 明确告诉用户现状，别让他以为「点了没反应」。
-        toast('已停止：正在跑的那条会收尾，已完成的保留；可随时再点开始续跑')
-      }
-    } catch (error) {
-      toast(error instanceof Error ? error.message : String(error))
-    }
-    // cancel 之后轮询可能已停（running 翻假），必须强制刷一次把停止后的
-    // 条刷出来——否则界面停在旧状态，又一次「点了没反应」。
-    await refreshDesc(true)
   }
 
   /* ── 图片 / 视频的画面识别 ─────────────────────────────────────────────── */
