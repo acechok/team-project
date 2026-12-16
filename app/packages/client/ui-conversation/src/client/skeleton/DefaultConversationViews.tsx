@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import clsx from 'clsx'
 import type { ConversationSessionSlotProps } from '../contract/slots.ts'
 import { conversationPhase } from '../contract/snapshot.ts'
 import { resolveActiveView } from '../view-selection.ts'
@@ -12,7 +13,7 @@ import css from './ConversationRoot.module.css'
  */
 export function DefaultConversationViews({
   view, useSession, useConversation, useConversationViews, inputActions, useStore, actions,
-  renderSlot, bindDraftPersistence, openView, useInspectCall,
+  renderSlot, bindDraftPersistence, openView, selectView, useInspectCall,
 }: ConversationSessionSlotProps) {
   const tabs = useConversationViews(value => value)
   const inspectCall = useInspectCall(value => value)
@@ -33,6 +34,26 @@ export function DefaultConversationViews({
   const viewId = view ?? active?.id
   return (
     <div className={css.viewArea}>
+      {/* Embedded occurrences (forensics analysis middle column) render no
+          conversation header — their tab strip lives here, always reachable
+          so a View opened through a tool-call link can be left again. The
+          main variant hides this strip (CSS): its header renders the tabs. */}
+      {tabs.length > 1 && (
+        <div className={css.embeddedViewTabs} data-conversation-embedded-tabs="">
+          {tabs.map(viewTab => (
+            <button
+              key={viewTab.id}
+              type="button"
+              role="tab"
+              aria-selected={viewTab.id === active?.id}
+              className={clsx(css.embeddedViewTab, viewTab.id === active?.id && css.embeddedViewTabActive)}
+              onClick={() => { selectView(viewTab.id) }}
+            >
+              {viewTab.label}
+            </button>
+          ))}
+        </div>
+      )}
       {viewId !== undefined && renderSlot('conversation.view', {
         inspectCall,
         viewRequest,

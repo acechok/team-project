@@ -413,6 +413,13 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         },
         bindDraftPersistence: write => inputHub.shell(sessionId).bindDraftPersistence(write),
         openView,
+        // Same activation as the header tab click: the embedded body's own
+        // switcher has no header, so this is its only way back to chat.
+        selectView: (view) => {
+          if (!viewTabs().some(tab => tab.id === view)) return
+          activateView(sessionId, view)
+          actions.setView(view)
+        },
       }
     },
   }, ConversationSession)

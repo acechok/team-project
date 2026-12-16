@@ -420,6 +420,8 @@ export interface ConversationSessionInjected {
   bindDraftPersistence: (write: (draft: DraftSnapshot) => void) => () => void
   /** Select and activate one View while addressing an opaque focus request to it. */
   openView: (view: string, focus: string) => void
+  /** Select one registered Conversation View without a focus request. */
+  selectView: (view: string) => void
 }
 
 /** Business callbacks injected into the strict Session header. */
