@@ -58,7 +58,7 @@ const argOf = (name, fallback) => {
 const DO_DELETE = argv.includes('--delete')
 const DO_GRADE = argv.includes('--grade')
 const PORT = argOf('port', process.env.BCP_PORT || '3082')
-const BASE = argOf('base', 'http://127.0.0.1:' + PORT)
+const BASE = argOf('base', 'http://' + (process.env.BCP_HOST || '127.0.0.1') + ':' + PORT)
 const USER = argOf('user', process.env.BCP_USER || 'admin')
 const PASS = argOf('pass', process.env.BCP_PASS || 'Bcp#2026Admin')
 const TOKEN = argOf('token', process.env.BCP_LAUNCH_TOKEN || 'HnllgChLE83niMUa96yi-x-cbycCMjKUxWRCq26qc58')
