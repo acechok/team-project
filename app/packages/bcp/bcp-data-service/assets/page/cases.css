@@ -1494,6 +1494,37 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 媒体识别控制带：从数据浏览页的聊天顶栏迁到检材信息页。
+   条体复用 browse.css 的 .db-asr，这里只负责区块标题与留白。 */
+.cw-media {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ck-line);
+}
+
+.cw-media-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+
+.cw-media-head h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ck-t1);
+}
+
+.cw-media-head span {
+  font-size: 11px;
+  color: var(--ck-t3);
+}
+
+.cw-media .db-asr {
+  margin-top: 8px;
+}
+
 .cw-heat {
   display: grid;
   grid-template-columns: 1fr 1fr;

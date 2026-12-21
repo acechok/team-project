@@ -88,7 +88,9 @@ def available() -> tuple[bool, str]:
     """视觉描述是否可用。``(False, 原因)`` 直接展示给用户。"""
     cfg = _config()
     if not cfg["model"]:
-        return False, "未配置视觉模型（设置 BCP_VISION_MODEL 后可用）"
+        # 这句话会原样展示在检材信息页的「画面识别」条上，必须能照着办：
+        # 模型管理页的角色选「视觉识别」，或部署时填 BCP_VISION_MODEL。
+        return False, "未配置视觉模型（模型管理页新增「视觉识别」模型，或设置 BCP_VISION_MODEL 后可用）"
     if not cfg["url"]:
         return False, "未配置视觉模型端点（BCP_VISION_API_URL）"
     return True, ""
