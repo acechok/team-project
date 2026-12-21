@@ -687,16 +687,18 @@ class LLMClient:
                 await _record(name, args, str(result)[:300])
                 logger.info(f"工具环: tool={name} args={str(args)[:120]}")
 
-            # 输入累积达预算 → 提前收敛（复用下方"预算耗尽"分支生成结论）
+            # 输入累积达预算 → 提前收敛（复用下方"信息收齐"分支生成结论）
             if used_chars >= char_budget:
                 logger.warning(
                     f"工具环：输入已达预算({used_chars}字符 >= {char_budget})，提前收敛")
                 break
 
-        # 步数上限或输入预算已达：移除 tools，请模型基于已收集信息给出最终结论
+        # 步数上限或输入预算已达：移除 tools，请模型基于已收集信息给出最终结论。
+        # 措辞不含"预算耗尽"：早前文案被模型原样转述给用户，读起来像系统在报
+        # "tokens 要耗尽"故障；此处只是流程性收尾指令，行为不变。
         working.append({
             "role": "user",
-            "content": "查询/上下文预算已用尽。请基于以上工具结果直接给出最终结论，尽量简短；若证据不足明确说明。",
+            "content": "工具查询阶段到此为止。请基于以上工具结果直接给出最终结论，尽量简短；若证据不足明确说明。",
         })
         payload = {
             "model": self.model,
