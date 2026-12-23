@@ -452,8 +452,15 @@ function shortString(value: unknown, cap: number): string | undefined {
   return trimmed.slice(0, cap)
 }
 
-/** Validate one raw knowledge entry (from API or LLM output). */
-export function parseKnowledgeEntry(value: unknown): KnowledgeEntry | { error: string } {
+/** Validate one raw knowledge entry (from API, LLM output, or a disk read).
+ *
+ * `preserveIdentity` is for the disk-read paths (readKnowledge / readPending):
+ * the stored `id`/`createdAt`/`updatedAt` are the entry's durable identity and
+ * the C13 review clock anchor — regenerating them on every boot (the pre-B3
+ * behaviour) silently re-minted ids each restart and reset every updatedAt to
+ * "now", which made the >90d stale-review check unreachable. New entries
+ * (API/LLM input) omit the flag and get fresh identity + timestamps. */
+export function parseKnowledgeEntry(value: unknown, options?: { preserveIdentity?: boolean }): KnowledgeEntry | { error: string } {
   const raw = readJson(value)
   if (raw === undefined) return { error: '知识条目必须是对象' }
   const type = raw.type
@@ -479,16 +486,20 @@ export function parseKnowledgeEntry(value: unknown): KnowledgeEntry | { error: s
   }
   const stamp = now()
   const evidence = shortString(raw.evidence, 120)
+  const keep = options?.preserveIdentity === true
+  const keptId = keep ? shortString(raw.id, 64) : undefined
+  const keptCreated = keep && typeof raw.createdAt === 'string' && Number.isFinite(Date.parse(raw.createdAt)) ? raw.createdAt : undefined
+  const keptUpdated = keep && typeof raw.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt)) ? raw.updatedAt : keptCreated
   return {
-    id: `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    id: keptId ?? `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
     type: type as KnowledgeEntryType,
     title,
     content,
     tags: stringList(raw.tags, KNOWLEDGE_LIMITS.tagsPerEntry).map(tag => tag.slice(0, 40)),
     ...(evidence !== undefined ? { evidence } : {}),
     source,
-    createdAt: stamp,
-    updatedAt: stamp,
+    createdAt: keptCreated ?? stamp,
+    updatedAt: keptUpdated ?? stamp,
   }
 }
 
@@ -664,7 +675,7 @@ export class ExpertStore {
       const list = Array.isArray(parsed?.entries) ? parsed.entries : []
       const valid: KnowledgeEntry[] = []
       for (const item of list) {
-        const entry = parseKnowledgeEntry(item)
+        const entry = parseKnowledgeEntry(item, { preserveIdentity: true })
         if ('id' in entry) valid.push(entry)
       }
       return valid.slice(0, KNOWLEDGE_LIMITS.entriesPerExpert)
@@ -1219,7 +1230,7 @@ export class ExpertStore {
       const list = Array.isArray(parsed?.entries) ? parsed.entries : []
       const valid: PendingEntry[] = []
       for (const item of list) {
-        const entry = parseKnowledgeEntry(item)
+        const entry = parseKnowledgeEntry(item, { preserveIdentity: true })
         if ('id' in entry) {
           valid.push({
             id: entry.id,
