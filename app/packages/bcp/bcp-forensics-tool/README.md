@@ -18,7 +18,7 @@ kind: "package-reference"
 | `bcp_query_clues` | Page the clue library by type, grade, review status, keyword, or cited record |
 | `bcp_save_clue` | File one clue anchored to existing records; two or more modules count as 多证据印证 |
 | `bcp_build_chain` | Assemble one crime-event chain (who, where, when, what) over saved clue ids |
-| `bcp_export_report` | Render a markdown or JSON report from the analysis, clues, and chains |
+| `bcp_export_report` | Write an HTML/Markdown/JSON report file: `content` is model-authored per the user's request (no fixed template); omitting `content` renders the legacy clue-library template; result gives a downloadable path/URL |
 | `bcp_kb_search` | Search the reference knowledge base (slang, law, case experience, platform notes); reference only, never evidence |
 
 The trigger and write tools declare no `isConcurrencySafe`, so they are exclusive by default; the query tools only read and have no side effects. Each tool checks `exec.signal.aborted` before calling the service and maps an unexpected failure to a stable `internal_error`, never to an exception the model must parse.

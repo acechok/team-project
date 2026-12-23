@@ -1125,16 +1125,27 @@ export interface ExportReportRequest {
   taskId: string
   /** `html` is the delivery format (self-contained, print-ready); markdown/json stay for tooling. */
   format?: 'markdown' | 'json' | 'html'
-  /** Restrict the report to these clues; omission exports the whole library. */
+  /**
+   * Full report body in Markdown, authored for the user's actual request.
+   *
+   * When non-empty the exported file contains exactly this content (no fixed
+   * sections, no automatic clue-library dump): markdown is written as-is,
+   * `format: 'html'` wraps it in a self-contained styled page, `json` stores
+   * `{ title, content }`. The legacy template mode below only applies when
+   * this field is omitted.
+   */
+  content?: string
+  /** Document title for custom content (prepended as H1 when content has none). */
+  title?: string
+  /** Restrict the (legacy template) report to these clues; omission exports the whole library. */
   clue_ids?: number[]
   chain_ids?: string[]
   /**
-   * Overall conclusion written into the report's 「分析结论」 section. The engine's
-   * own reports/task_X.json is usually absent, so without this the section stays
-   * empty — the agent already has the conclusion in its reply, and passes it here.
+   * Overall conclusion written into the template report's 「分析结论」 section.
+   * Only used in legacy template mode (when {@link content} is omitted).
    */
   conclusion?: string
-  /** Investigative next steps rendered under 侦查建议. */
+  /** Investigative next steps rendered under 侦查建议 (legacy template mode). */
   recommendations?: string[]
 }
 
@@ -1147,6 +1158,10 @@ export interface ExportReportResult {
   clue_count: number
   chain_count: number
   download_url: string
+  /** `custom` when the file carries model-authored content; omitted for template mode. */
+  mode?: 'custom' | 'template'
+  /** Document title for custom exports. */
+  title?: string
 }
 
 /** Location of a rendered report, resolved for the download route. */

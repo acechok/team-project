@@ -330,6 +330,10 @@ export const REPORT_OUTPUT_SCHEMA = {
     properties: {
       report_id: { type: 'string', required: true },
       format: { type: 'string', required: true, enum: ['markdown', 'json', 'html'] },
+      // 按需模式：custom = 文件内容是模型按用户需求撰写的 content（非固定模板），
+      // template = 旧的固定线索库报告模板；title 为自定义文档标题。
+      mode: { type: 'string' },
+      title: { type: 'string' },
       size_bytes: { type: 'number', required: true },
       path: { type: 'string', required: true },
       clue_count: { type: 'number', required: true },

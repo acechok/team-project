@@ -723,10 +723,10 @@ export function ReportPanel({ sessionId }: ReportPanelProps): ReactNode {
           {loading ? '汇总中…' : '刷新'}
         </button>
         <button type="button" style={BTN} onClick={exportMarkdown} disabled={data === undefined}>
-          导出 Markdown
+          下载 Markdown
         </button>
         <button type="button" style={BTN_PRIMARY} onClick={exportHtml} disabled={data === undefined}>
-          导出 HTML / 打印
+          下载 HTML / 打印
         </button>
       </div>
     </div>

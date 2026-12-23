@@ -158,6 +158,8 @@ function fingerprintOf(etag: string): string {
 }
 /** Page reads and the one write are small JSON bodies; anything larger is hostile. */
 const MAX_BODY_BYTES = 64 * 1024
+/** Report export carries the model-authored document body; allow a full report. */
+const EXPORT_BODY_BYTES = 1024 * 1024
 
 /** The reads the page needs; the Host service satisfies this structurally. */
 export interface EvidenceCenterSource {
@@ -388,13 +390,13 @@ function splitUrl(req: IncomingMessage): { pathname: string; params: URLSearchPa
 }
 
 /** Collect a bounded request body as UTF-8 text; null past the ceiling. */
-async function readBoundedBody(req: IncomingMessage): Promise<string | null> {
+async function readBoundedBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string | null> {
   const chunks: Buffer[] = []
   let size = 0
   try {
     for await (const chunk of req as AsyncIterable<Buffer>) {
       size += chunk.byteLength
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         // Drain the remainder so the refusal is a readable response.
         req.resume()
         return null
@@ -416,13 +418,14 @@ async function readBoundedBody(req: IncomingMessage): Promise<string | null> {
 async function readJsonObject(
   req: IncomingMessage,
   res: ServerResponse,
+  maxBytes = MAX_BODY_BYTES,
 ): Promise<Record<string, unknown> | null> {
   const essence = String(req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase()
   if (essence !== 'application/json') {
     sendJson(res, 415, { error: { code: 'invalid_request', message: 'content-type must be application/json' } })
     return null
   }
-  const text = await readBoundedBody(req)
+  const text = await readBoundedBody(req, maxBytes)
   if (text === null) {
     sendJson(res, 413, { error: { code: 'invalid_request', message: 'request body is too large' } })
     return null
@@ -843,8 +846,10 @@ async function serveIndex(res: ServerResponse): Promise<void> {
   res.end(html)
 }
 
-/** Serve one rendered report as a download; the engine already validated its path. */
-async function serveReport(res: ServerResponse, file: ReportFile, reportId: string): Promise<void> {
+/** Serve one rendered report; `download` forces an attachment for every format. */
+async function serveReport(
+  res: ServerResponse, file: ReportFile, reportId: string, download = false,
+): Promise<void> {
   let bytes: Buffer
   try {
     bytes = await readFile(file.path)
@@ -859,11 +864,12 @@ async function serveReport(res: ServerResponse, file: ReportFile, reportId: stri
   res.setHeader('content-type', isJson
     ? 'application/json; charset=utf-8'
     : isHtml ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8')
-  // HTML 是交付件：自带样式，打开即读、Ctrl+P 直接出 PDF，所以 inline；
-  // md/json 是给工具与归档用的，继续走附件下载。
-  res.setHeader('content-disposition', isHtml
-    ? `inline; filename="${reportId}.html"`
-    : `attachment; filename="${reportId}${isJson ? '.json' : '.md'}"`)
+  // HTML 可直接打开阅读（inline）；但用户要的是「下载到自己电脑」：带
+  // download=1 时一律按附件下发（Content-Disposition: attachment），浏览器
+  // 保存到本地默认下载目录，而不是只在服务器 reports/ 里找。md/json 默认附件。
+  const disposition = (isHtml && !download) ? 'inline' : 'attachment'
+  res.setHeader('content-disposition',
+    `${disposition}; filename="${reportId}${isJson ? '.json' : isHtml ? '.html' : '.md'}"`)
   res.setHeader('cache-control', 'no-store')
   res.setHeader('x-content-type-options', 'nosniff')
   res.end(bytes)
@@ -2406,7 +2412,10 @@ async function handleApi(
 
   // Writes after prepare: filing a clue, reviewing it, building a chain, exporting.
   if (req.method === 'POST') {
-    const body = await readJsonObject(req, res)
+    // 导出报告可携带模型撰写的全文 content（长报告 >64KB），单独放宽上限；
+    // 其余写接口仍按 64KB 拒收。
+    const body = await readJsonObject(
+      req, res, endpoint === 'export' ? EXPORT_BODY_BYTES : MAX_BODY_BYTES)
     if (body === null) return
     const bodyTask = textField(body, 'task').length > 0 ? textField(body, 'task') : taskId
     try {
@@ -2529,10 +2538,14 @@ async function handleApi(
         case 'export': {
           const format = reportFormat(textField(body, 'format'))
           const conclusion = textField(body, 'conclusion').trim()
+          const content = textField(body, 'content')
+          const title = textField(body, 'title').trim()
           const advice = stringList(body['recommendations'])
           const exported = await source.exportReport({
             taskId: bodyTask,
             format,
+            ...(content.trim().length === 0 ? {} : { content }),
+            ...(title.length === 0 ? {} : { title }),
             ...(numberList(body['clue_ids']).length === 0 ? {} : { clue_ids: numberList(body['clue_ids']) }),
             ...(stringList(body['chain_ids']).length === 0 ? {} : { chain_ids: stringList(body['chain_ids']) }),
             ...(conclusion.length === 0 ? {} : { conclusion }),
@@ -2849,7 +2862,9 @@ async function handleApi(
         const reportId = textParam(params, 'id')
         const format = reportFormat(textParam(params, 'format'))
         const file = await source.reportFile(taskId, reportId, format)
-        await serveReport(res, file, reportId)
+        const download = ['1', 'true', 'yes'].includes(
+          textParam(params, 'download').trim().toLowerCase())
+        await serveReport(res, file, reportId, download)
         return
       }
       default:

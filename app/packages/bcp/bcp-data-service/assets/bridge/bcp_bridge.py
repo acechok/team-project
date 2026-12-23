@@ -34,7 +34,7 @@ Operations:
                  set the human review state of one clue
   buildChain     assemble a person/place/action/time chain over saved clues
   queryChains    list saved event chains
-  exportReport   render a markdown/json report of analysis + clues + chains
+  exportReport   write a report file (custom content authored per user request, or legacy template from clues + chains)
   ask            answer one question over selected evidence tasks, with citations
 
 Design: the original bcp-analyzer autonomous pipeline is preserved verbatim — the
@@ -8692,10 +8692,262 @@ def _report_html(task_id: str, report: dict, clues: list, chains: list,
     return "".join(body)
 
 
+_FREEFORM_CSS = """
+:root{--ink:#1f2937;--ink2:#4b5563;--ink3:#6b7280;--line:#e5e7eb;--paper:#fff;--soft:#f8fafc;--accent:#1e4e8c}
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f8;color:var(--ink);
+  font:15px/1.8 "Microsoft YaHei","PingFang SC","Hiragino Sans GB","Source Han Sans SC",sans-serif;}
+.doc{max-width:980px;margin:0 auto;background:var(--paper);padding:48px 56px 56px;
+  box-shadow:0 1px 3px rgba(16,24,40,.07);word-break:break-word}
+h1{font-size:26px;line-height:1.35;margin:0 0 18px;padding-bottom:12px;border-bottom:2px solid var(--line)}
+h2{font-size:21px;line-height:1.45;margin:34px 0 14px;padding-left:11px;border-left:4px solid var(--accent);
+  break-after:avoid;page-break-after:avoid}
+h3{font-size:17px;margin:26px 0 10px;color:var(--ink)}
+h4,h5,h6{font-size:15px;margin:20px 0 8px;color:var(--ink2)}
+p{margin:10px 0}
+ul,ol{margin:8px 0 12px;padding-left:26px}
+li{margin:4px 0}
+blockquote{margin:12px 0;padding:8px 14px;border-left:3px solid var(--line);background:var(--soft);
+  color:var(--ink2)}
+blockquote p{margin:4px 0}
+code{font-family:ui-monospace,Consolas,monospace;font-size:12.8px;background:#f1f5f9;padding:1px 5px;
+  border-radius:4px}
+pre{margin:12px 0;padding:12px 14px;background:#f3f5f8;border:1px solid var(--line);border-radius:7px;
+  overflow-x:auto}
+pre code{background:none;padding:0;font-size:12.3px;line-height:1.75;white-space:pre}
+pre.mermaid{background:#fbfcfd;text-align:center;white-space:pre-wrap;border-radius:8px}
+pre.mermaid svg{max-width:100%;height:auto}
+table{border-collapse:collapse;width:100%;margin:14px 0;font-size:13.8px}
+th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft);font-weight:600}
+hr{border:none;border-top:1px solid var(--line);margin:24px 0}
+a{color:var(--accent);word-break:break-all}
+@media print{body{background:#fff}.doc{box-shadow:none;max-width:none;padding:0}
+  h2{break-after:avoid;page-break-after:avoid}}
+"""
+
+_MD_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$")
+_MD_INLINE = re.compile(r"`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\s]+)\)")
+_MD_BOLD = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__")
+_MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+
+
+def _is_table_sep(line: str) -> bool:
+    s = line.strip()
+    return "|" in s and "-" in s and all(ch in "|-: \t" for ch in s)
+
+
+def _split_table_cells(line: str) -> list:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [cell.strip() for cell in s.split("|")]
+
+
+def _md_inline(text: str) -> str:
+    """Inline markdown (code, links, bold, italic) on an escaped text line."""
+    slots: list = []
+
+    def put(fragment: str) -> str:
+        slots.append(fragment)
+        return f"\x00{len(slots) - 1}\x00"
+
+    def repl(match: "re.Match[str]") -> str:
+        code = match.group(1)
+        if code is not None:
+            return put(f"<code>{_esc(code)}</code>")
+        label = match.group(2) or ""
+        url = match.group(3) or ""
+        if re.match(r"^(https?:|mailto:|#|/)[^\s]*$", url, re.I):
+            return put(f'<a href="{_esc(url)}" target="_blank" rel="noopener noreferrer">'
+                       f"{_esc(label)}</a>")
+        # 本地路径/未知协议不做超链接，保留可读文本
+        return put(_esc(label))
+
+    masked = _MD_INLINE.sub(repl, text)
+    out = _esc(masked)
+    out = _MD_BOLD.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", out)
+    out = _MD_ITALIC.sub(r"<em>\1</em>", out)
+    for idx, fragment in enumerate(slots):
+        out = out.replace(f"\x00{idx}\x00", fragment)
+    return out
+
+
+def _md_to_html(md_text: str, mermaid: bool = False) -> str:
+    """Practical markdown → HTML for free-form report bodies authored by the model.
+
+    Supports headings, paragraphs, lists, tables, blockquotes, fenced code,
+    horizontal rules, inline code/bold/italic/links and mermaid fences. Every
+    piece of text is HTML-escaped before formatting; unknown markdown syntax
+    degrades to readable paragraphs instead of being dropped.
+    """
+    lines = str(md_text or "").replace("\r\n", "\n").split("\n")
+    out: list = []
+    total = len(lines)
+    i = 0
+
+    def block_start(idx: int) -> bool:
+        s = lines[idx].strip()
+        if not s:
+            return True
+        if _MD_FENCE_LINE.match(s):
+            return True
+        if re.match(r"^#{1,6}\s+", s) or s.startswith(">"):
+            return True
+        if re.match(r"^[-*+]\s+", s) or re.match(r"^\d+[.)]\s+", s):
+            return True
+        if re.match(r"^([-*_])(\s*\1){2,}$", s):
+            return True
+        if "|" in s and idx + 1 < total and _is_table_sep(lines[idx + 1]):
+            return True
+        return False
+
+    while i < total:
+        line = lines[i]
+        s = line.strip()
+        if not s:
+            i += 1
+            continue
+        fence = _MD_FENCE_LINE.match(s)
+        if fence:
+            mark = fence.group(1)
+            lang = (fence.group(2) or "").lower()
+            i += 1
+            buf: list = []
+            while i < total:
+                closing = re.match(r"^(`{3,}|~{3,})\s*$", lines[i].strip())
+                if closing and closing.group(1)[0] == mark[0] and len(closing.group(1)) >= len(mark):
+                    i += 1
+                    break
+                buf.append(lines[i])
+                i += 1
+            code = "\n".join(buf)
+            if lang == "mermaid" and mermaid:
+                out.append(f'<pre class="mermaid">{_esc(code)}</pre>')
+            else:
+                cls = f' class="language-{_esc(lang)}"' if lang and lang != "text" else ""
+                out.append(f"<pre><code{cls}>{_esc(code)}</code></pre>")
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)$", s)
+        if heading:
+            level = len(heading.group(1))
+            out.append(f"<h{level}>{_md_inline(heading.group(2).strip())}</h{level}>")
+            i += 1
+            continue
+        if re.match(r"^([-*_])(\s*\1){2,}$", s):
+            out.append("<hr>")
+            i += 1
+            continue
+        if s.startswith(">"):
+            buf = []
+            while i < total and lines[i].strip().startswith(">"):
+                buf.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                i += 1
+            out.append("<blockquote>" + _md_to_html("\n".join(buf), mermaid=mermaid)
+                       + "</blockquote>")
+            continue
+        if "|" in s and i + 1 < total and _is_table_sep(lines[i + 1]):
+            header = _split_table_cells(s)
+            i += 2
+            rows: list = []
+            while i < total and "|" in lines[i] and lines[i].strip() != "":
+                rows.append(_split_table_cells(lines[i]))
+                i += 1
+            head_html = "".join(f"<th>{_md_inline(cell)}</th>" for cell in header)
+            body_html = "".join(
+                "<tr>" + "".join(f"<td>{_md_inline(cell)}</td>" for cell in row) + "</tr>"
+                for row in rows)
+            out.append(f"<table><thead><tr>{head_html}</tr></thead>"
+                       f"<tbody>{body_html}</tbody></table>")
+            continue
+        unordered = re.match(r"^\s*[-*+]\s+(.*)$", line)
+        ordered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
+        if unordered or ordered:
+            is_ordered = bool(ordered) and not unordered
+            pattern = r"^\s*\d+[.)]\s+(.*)$" if is_ordered else r"^\s*[-*+]\s+(.*)$"
+            items: list = []
+            while i < total:
+                item = re.match(pattern, lines[i])
+                if item:
+                    items.append(item.group(1).strip())
+                    i += 1
+                elif (lines[i].strip() and not block_start(i) and items):
+                    items[-1] += " " + lines[i].strip()
+                    i += 1
+                else:
+                    break
+                # 缩进续行并入当前项
+                while (i < total and lines[i].strip()
+                       and not re.match(pattern, lines[i]) and not block_start(i)):
+                    items[-1] += " " + lines[i].strip()
+                    i += 1
+            tag = "ol" if is_ordered else "ul"
+            out.append(f"<{tag}>" + "".join(f"<li>{_md_inline(item)}</li>" for item in items)
+                       + f"</{tag}>")
+            continue
+        buf = [s]
+        i += 1
+        while i < total and lines[i].strip() and not block_start(i):
+            buf.append(lines[i].strip())
+            i += 1
+        out.append("<p>" + "<br>".join(_md_inline(entry) for entry in buf) + "</p>")
+    return "".join(out)
+
+
+def _md_title(md_text: str) -> str:
+    """First H1 of a markdown body, stripped of inline emphasis markers."""
+    for line in str(md_text or "").splitlines():
+        match = re.match(r"^#\s+(.*)$", line.strip())
+        if match:
+            return re.sub(r"[*`]", "", match.group(1)).strip()
+    return ""
+
+
+def _freeform_html(title: str, md_text: str, mermaid_js: str = "") -> tuple:
+    """Wrap model-authored markdown in a self-contained, print-ready HTML file.
+
+    No fixed report skeleton (no cover/TOC/KPI/clue-library appendix): the
+    document is exactly the content the model wrote for the user's request,
+    only styled for reading and printing. Returns (html, mermaid_warnings).
+    """
+    clean_md, warnings = _sanitize_mermaid_blocks(md_text)
+    doc_title = (title or "").strip() or _md_title(clean_md) or "报告"
+    has_mermaid = bool(mermaid_js) and bool(re.search(r"^```mermaid", clean_md, re.M | re.I))
+    parts = [
+        '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        f"<title>{_esc(doc_title)}</title>",
+        f"<style>{_FREEFORM_CSS}</style></head><body><div class=\"doc\">",
+        _md_to_html(clean_md, mermaid=has_mermaid),
+        "</div>",
+    ]
+    if has_mermaid:
+        parts.append(
+            "<script>" + mermaid_js + "</script>"
+            "<script>mermaid.initialize({startOnLoad:true,theme:'neutral',"
+            "securityLevel:'strict',fontFamily:'inherit',"
+            "flowchart:{htmlLabels:false}});</script>")
+    for warning in warnings:
+        parts.append(f"<!-- mermaid-warning: {_esc(warning)} -->")
+    parts.append("</body></html>")
+    return "".join(parts), warnings
+
+
 def _op_export_report(req: dict) -> dict:
-    """Write a review-ready report (markdown/json/html) for one task and return its id."""
+    """Write a report file (markdown/json/html) for one task and return its id.
+
+    Two modes:
+    - custom (request.content non-empty): the delivered file contains exactly the
+      model-authored markdown the user's request asked for — no fixed sections,
+      no automatic template. `format` only picks the container (markdown stays
+      as-is; html wraps the same content in a self-contained styled page; json
+      stores {title, content}).
+    - template (no content): legacy review-ready report rendered from the clue
+      library and event chains (fixed 电子数据线索分析报告 sections).
+    """
     from config import WORK_DIR
-    from engine.storage import RecordStore
     task_id = req.get("taskId") or ""
     _require_task_db(task_id)
     request = req.get("request") or {}
@@ -8703,70 +8955,80 @@ def _op_export_report(req: dict) -> dict:
     if fmt not in ("markdown", "json", "html"):
         raise _Err("invalid_request", "format must be markdown, json or html")
 
-    report_path = Path(WORK_DIR) / "reports" / f"task_{task_id}.json"
+    content = str(request.get("content") or "").replace("\r\n", "\n").strip()
+    title = str(request.get("title") or "").strip()
+    custom_mode = content != ""
+    if custom_mode and title and not re.match(r"^#\s", content):
+        content = f"# {title}\n\n{content}"
+    doc_title = title or (_md_title(content) if custom_mode else "")
+
     report = {}
-    if report_path.exists():
-        try:
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("unreadable report %s: %s", report_path, exc)
-
-    # 会话里归纳出来的结论由调用方带回（export_report 的 conclusion/recommendations）：
-    # 引擎自跑分析那份 report json 常常不存在，光靠它「分析结论」永远是一句
-    # 「未生成总体结论」——交付件第一屏就露空。这里只做覆盖，不回写文件。
-    conclusion = str(request.get("conclusion") or "").strip()
-    if conclusion:
-        report["overall_summary"] = conclusion
-    recommendations = request.get("recommendations") or []
-    if isinstance(recommendations, list):
-        cleaned = [str(x).strip() for x in recommendations if str(x).strip()]
-        if cleaned:
-            report["recommendations"] = cleaned
-
-    # P3-NEW-01：「分析结论」章节要的是一句话结论。带人工 conclusion 时取它；
-    # 否则优先纯文本 short_summary，再取非标题开头的 summary（引擎自跑报告里
-    # 它就是纯文本段落）；最后才是 overall_summary 的首个非标题非表格行——
-    # 那份字段在引擎自跑报告里常是一整份 H1 开头的 markdown 报告（全文已另进
-    # 附录），绝不能整块塞进结论位。
-    short = conclusion
-    if not short:
-        short = str(report.get("short_summary") or "").strip()
-    if not short:
-        cand = str(report.get("summary") or "").strip()
-        short = "" if cand.startswith("#") else cand
-    if not short:
-        for line in str(report.get("overall_summary") or "").splitlines():
-            text = line.strip()
-            if not text or text.startswith(("#", "|", "-", "*", ">", "```")):
-                continue
-            short = text
-            break
-    report["short_summary"] = short
-
-    with _open(task_id) as store:
-        clue_ids = request.get("clue_ids") or []
-        if clue_ids:
-            clues = store.get_clues_by_ids(clue_ids)
-        else:
-            clues = store.get_clues(limit=_MAX_EXPORT_CLUES)["clues"]
-        # 软废弃过滤（11.12 P0）：已废弃线索不进报告正文。若模型显式点名了
-        # 它（clue_ids 路径），保留行但打「已作废」标记，读者知道这条不要采信。
-        for c in clues:
+    clues: list = []
+    chains: list = []
+    if not custom_mode:
+        report_path = Path(WORK_DIR) / "reports" / f"task_{task_id}.json"
+        if report_path.exists():
             try:
-                cx = json.loads(c.get("extra") or "{}")
-            except Exception:
-                cx = {}
-            if isinstance(cx, dict) and cx.get("retired"):
-                c["retired"] = True
-                if cx.get("superseded_by"):
-                    c["superseded_by"] = int(cx["superseded_by"])
-        if not clue_ids:
-            clues = [c for c in clues if not c.get("retired")]
-        chain_ids = request.get("chain_ids") or []
-        if chain_ids:
-            chains = [c for c in (store.get_chain(cid) for cid in chain_ids) if c]
-        else:
-            chains = store.query_chains(limit=200)["chains"]
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("unreadable report %s: %s", report_path, exc)
+
+        # 会话里归纳出来的结论由调用方带回（export_report 的 conclusion/recommendations）：
+        # 引擎自跑分析那份 report json 常常不存在，光靠它「分析结论」永远是一句
+        # 「未生成总体结论」——交付件第一屏就露空。这里只做覆盖，不回写文件。
+        conclusion = str(request.get("conclusion") or "").strip()
+        if conclusion:
+            report["overall_summary"] = conclusion
+        recommendations = request.get("recommendations") or []
+        if isinstance(recommendations, list):
+            cleaned = [str(x).strip() for x in recommendations if str(x).strip()]
+            if cleaned:
+                report["recommendations"] = cleaned
+
+        # P3-NEW-01：「分析结论」章节要的是一句话结论。带人工 conclusion 时取它；
+        # 否则优先纯文本 short_summary，再取非标题开头的 summary（引擎自跑报告里
+        # 它就是纯文本段落）；最后才是 overall_summary 的首个非标题非表格行——
+        # 那份字段在引擎自跑报告里常是一整份 H1 开头的 markdown 报告（全文已另进
+        # 附录），绝不能整块塞进结论位。
+        short = conclusion
+        if not short:
+            short = str(report.get("short_summary") or "").strip()
+        if not short:
+            cand = str(report.get("summary") or "").strip()
+            short = "" if cand.startswith("#") else cand
+        if not short:
+            for line in str(report.get("overall_summary") or "").splitlines():
+                text = line.strip()
+                if not text or text.startswith(("#", "|", "-", "*", ">", "```")):
+                    continue
+                short = text
+                break
+        report["short_summary"] = short
+
+        with _open(task_id) as store:
+            clue_ids = request.get("clue_ids") or []
+            if clue_ids:
+                clues = store.get_clues_by_ids(clue_ids)
+            else:
+                clues = store.get_clues(limit=_MAX_EXPORT_CLUES)["clues"]
+            # 软废弃过滤（11.12 P0）：已废弃线索不进报告正文。若模型显式点名了
+            # 它（clue_ids 路径），保留行但打「已作废」标记，读者知道这条不要采信。
+            for c in clues:
+                try:
+                    cx = json.loads(c.get("extra") or "{}")
+                except Exception:
+                    cx = {}
+                if isinstance(cx, dict) and cx.get("retired"):
+                    c["retired"] = True
+                    if cx.get("superseded_by"):
+                        c["superseded_by"] = int(cx["superseded_by"])
+            if not clue_ids:
+                clues = [c for c in clues if not c.get("retired")]
+            chain_ids = request.get("chain_ids") or []
+            if chain_ids:
+                chains = [c for c in (store.get_chain(cid) for cid in chain_ids) if c]
+            else:
+                chains = store.query_chains(limit=200)["chains"]
 
     report_id = f"report_{task_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
     out_dir = Path(WORK_DIR) / "reports"
@@ -8783,7 +9045,32 @@ def _op_export_report(req: dict) -> dict:
             stale_marked.append(old.name)
         except OSError as exc:
             logger.warning("stale-rename failed for %s: %s", old, exc)
-    if fmt == "markdown":
+    body = ""
+    if custom_mode:
+        if fmt == "markdown":
+            body = content.rstrip() + "\n"
+            out_path = out_dir / f"{report_id}.md"
+            out_path.write_text(body, encoding="utf-8")
+        elif fmt == "html":
+            # 交付版：内容由模型按需求撰写，这里只做通用 markdown → 自包含 HTML
+            # 样式化（不套固定报告章节）；mermaid 运行时同样内联，离线可渲染。
+            body, _warnings = _freeform_html(doc_title, content,
+                                             mermaid_js=_mermaid_runtime_js())
+            out_path = out_dir / f"{report_id}.html"
+            out_path.write_text(body, encoding="utf-8")
+        else:
+            payload = {
+                "report_id": report_id,
+                "task_id": task_id,
+                "generated_at": _now(),
+                "mode": "custom",
+                "title": doc_title,
+                "content": content,
+            }
+            body = json.dumps(payload, ensure_ascii=False, indent=2)
+            out_path = out_dir / f"{report_id}.json"
+            out_path.write_text(body, encoding="utf-8")
+    elif fmt == "markdown":
         body = _report_markdown(task_id, report, clues, chains)
         out_path = out_dir / f"{report_id}.md"
         out_path.write_text(body, encoding="utf-8")
@@ -8809,9 +9096,9 @@ def _op_export_report(req: dict) -> dict:
             "clues": clues,
             "chains": chains,
         }
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
         out_path = out_dir / f"{report_id}.json"
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
+        out_path.write_text(body, encoding="utf-8")
 
     # 可审计性封条（取证合规）：内容哈希 + 引用完整性。哈希让「这份报告是否被
     # 改过」可机检；引用校验把「报告里引到的线索 id 是否都真实在库」显式化——
@@ -8837,12 +9124,18 @@ def _op_export_report(req: dict) -> dict:
         "path": str(out_path),
         "clue_count": len(clues),
         "chain_count": len(chains),
-        "download_url": f"/bcp/api/report?task={task_id}&id={report_id}&format={fmt}",
+        # download=1 → 下载路由强制 Content-Disposition: attachment，模型/前端
+        # 直接引用该链接即可把文件下载到本地（而不是只在服务器 reports 目录里找）。
+        "download_url": f"/bcp/api/report?task={task_id}&id={report_id}&format={fmt}&download=1",
         "content_hash": content_hash,
         "hash_algorithm": "sha256",
         "chain_refs_total": chain_total,
         "chain_refs_broken": chain_broken,
     }
+    if custom_mode:
+        result["mode"] = "custom"
+        if doc_title:
+            result["title"] = doc_title
     if stale_marked:
         # 幂等命名回执（建议7）：模型/用户知道旧版去哪了，不用靠文件名猜。
         result["superseded_reports"] = stale_marked

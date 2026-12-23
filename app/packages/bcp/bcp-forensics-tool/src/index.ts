@@ -135,21 +135,20 @@ const BUILD_CHAIN_DESCRIPTION =
   + 'to the incident in a single call rather than one story per subset of clues.'
 
 const EXPORT_REPORT_DESCRIPTION =
-  'Render a review-ready report from the latest analysis plus the clue library and event chains. '
-  + 'Use format "html" for anything a person will read: it is a self-contained styled page — opens offline, '
-  + 'Ctrl+P prints to PDF — with a cover (检材/持有人/数据规模), 分析结论, one card per clue (七何 fields, '
-  + 'collapsible record locators), chain timelines with quoted originals, and a data overview. '
-  + '"markdown" stays for pasting into Word/mail and "json" for machine use. '
-  + 'ALWAYS pass conclusion (2-5 sentences: what the evidence establishes, and what it does NOT establish) — '
-  + 'the engine keeps no overall summary of its own, so without it the 分析结论 section renders empty. '
-  + 'When admissions and denials coexist in the archive, the conclusion must state BOTH accounts and what '
-  + 'would settle between them - never write a one-sided conclusion the records contradict. '
-  + 'Put a ```mermaid fenced block INSIDE the conclusion text to embed diagrams: a fund flowchart (nodes=accounts, '
-  + 'edges=transfers with amounts) and a tiered role graph of the case — flowchart TB with one subgraph per role '
-  + 'tier (嫌疑人/上游/下游…), classDef coloring per tier (suspect red #c0392b, upstream purple #8e44ad, '
-  + 'downstream blue #2980b9…), node labels "name<br>one-line role evidence" quoted from clues, edges labeled '
-  + 'with the relationship. Keep each diagram ≤30 nodes and conservative syntax. '
-  + 'recommendations is an optional list of next investigative steps. Returns a report id and a download path.'
+  'Write a report file (HTML or Markdown) for the user. THE CONTENT IS YOURS TO AUTHOR for the request at hand: '
+  + 'pass `content` = the complete report body in Markdown written from your analysis, shaped by what the user actually asked '
+  + '(e.g. 资金流向专题 / 某人行为核查 / 某事件时间线 / 综合研判 / 某问题专项说明). Headings, sections, length, tables, '
+  + 'tone and emphasis follow that request — NEVER fall back to a fixed 「电子数据线索分析报告」 skeleton, and do not dump '
+  + 'the whole clue library unless the user asked for a full-library report. Cite evidence with record_id / verbatim quotes '
+  + 'as usual; include ```mermaid diagrams when helpful. '
+  + '`title` sets the document title (optional; otherwise the first heading is used). '
+  + '`format`: "html" for a deliverable a person reads (self-contained styled page, opens offline, Ctrl+P → PDF), '
+  + '"markdown" for pasting into Word/mail, "json" for machine use. '
+  + 'LEGACY TEMPLATE MODE (only when `content` is omitted): the engine renders a fixed review-ready report from the clue '
+  + 'library + event chains; conclusion/recommendations/clue_ids/chain_ids apply ONLY to that mode — prefer `content` in '
+  + 'conversation unless the user explicitly asks for the standard clue-library report. '
+  + 'The result returns `path` and `download_url` (attachment download). In your reply, give the user a clickable download '
+  + 'link as Markdown, e.g. `[下载报告](<path>)` using the exact returned path — clicking downloads the file to their computer.'
 
 const CORROBORATE_DESCRIPTION =
   'Sweep one event hint (person, account, amount, place, phrase) across EVERY data family of a package '
@@ -1002,6 +1001,19 @@ function registerBcpTools(ctx: Context): void {
     name: 'bcp_export_report',
     description: EXPORT_REPORT_DESCRIPTION,
     parameters: {
+      title: {
+        type: 'string',
+        description: 'Document title for the report (optional; when content has no top-level heading it is '
+          + 'prepended as the H1; also used as the HTML <title>).',
+      },
+      content: {
+        type: 'string',
+        description: 'The complete report body in Markdown, authored for the user\'s actual request — this is the '
+          + 'content of the file, not limited to any fixed template. Structure, headings, length and style follow '
+          + 'what the user asked. When provided, format only chooses the container (markdown as-is / styled HTML page '
+          + '/ JSON with {title, content}); the fixed clue-library template is NOT used. Omit only when the user '
+          + 'explicitly wants the standard full-library report.',
+      },
       format: {
         type: 'string',
         enum: ['html', 'markdown', 'json'],
@@ -1010,23 +1022,23 @@ function registerBcpTools(ctx: Context): void {
       },
       conclusion: {
         type: 'string',
-        description: 'Overall conclusion for the 分析结论 section: what the evidence establishes and '
-          + 'what it does not. Strongly recommended — otherwise that section is empty.',
+        description: 'Legacy template mode only (ignored when content is provided): overall conclusion for the '
+          + 'fixed 分析结论 section.',
       },
       recommendations: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Optional next investigative steps (调证/扩线/核查方向), one per item.',
+        description: 'Legacy template mode only (ignored when content is provided): next investigative steps, one per item.',
       },
       clue_ids: {
         type: 'array',
         items: { type: 'number' },
-        description: 'Restrict the report to these clues; omission exports the whole library.',
+        description: 'Legacy template mode only: restrict the generated template report to these clues; omission exports the whole library.',
       },
       chain_ids: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Restrict the report to these event chains; omission exports all of them.',
+        description: 'Legacy template mode only: restrict the generated template report to these event chains; omission exports all.',
       },
     },
     output: { schema: REPORT_OUTPUT_SCHEMA, render: renderValue },
@@ -1038,6 +1050,8 @@ function registerBcpTools(ctx: Context): void {
         return await ctx.bcp.exportReport({
           taskId,
           ...(args.format === undefined ? {} : { format: args.format }),
+          ...(args.title === undefined ? {} : { title: args.title }),
+          ...(args.content === undefined ? {} : { content: args.content }),
           ...(args.clue_ids === undefined ? {} : { clue_ids: coerceNumberArray(args.clue_ids) ?? args.clue_ids }),
           ...(args.chain_ids === undefined ? {} : { chain_ids: coerceStringArray(args.chain_ids) ?? args.chain_ids }),
           ...(args.conclusion === undefined ? {} : { conclusion: args.conclusion }),

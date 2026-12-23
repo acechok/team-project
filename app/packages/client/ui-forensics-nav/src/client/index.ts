@@ -244,13 +244,14 @@ function syncPersonalUrl(): void {
  */
 export function apply(ctx: ClientContext): void {
   // 会话模型按 analysisSeed 的指示把研判报告写成磁盘路径链接
-  // （[下载研判报告](D:/…/reports/report_<task>_<ts>.html)），而报告文件在
+  // （[下载报告](D:/…/reports/report_<task>_<ts>.html)），而报告文件在
   // 部署机的文件系统上，浏览器无法打开 file:// 路径；ui-chat 默认把这类
   // 链接交给 Sidebar 资源系统，Sidebar 又要求有挂载的会话面板，两者叠加
   // 的结果就是点击弹「无法打开文件」。这里注册 chatFileLinkFallback：从
   // 文件名解析出 taskId / reportId / 格式，转成同源 HTTP 下载端点
-  // （/bcp/api/report，fence 与 BCP 会话 cookie 同源自动携带），新标签页
-  // 直接渲染/下载报告。匹配不上的路径返回 false，ui-chat 走原逻辑。
+  // （/bcp/api/report，fence 与 BCP 会话 cookie 同源自动携带）并带
+  // download=1 —— 浏览器按附件直接保存到用户本机，而不是新标签页预览、
+  // 只能在服务器 reports 目录里找文件。匹配不上的路径返回 false，ui-chat 走原逻辑。
   ctx.provide('chatFileLinkFallback', {
     open(path: string): boolean {
       const name = path.split(/[\\/]/u).pop() ?? ''
@@ -261,8 +262,17 @@ export function apply(ctx: ClientContext): void {
       const fmt = ext === 'md' ? 'markdown' : ext
       const reportId = name.slice(0, -(ext.length + 1))
       const url = `${window.location.origin}/bcp/api/report?task=${encodeURIComponent(task)}`
-        + `&id=${encodeURIComponent(reportId)}&format=${fmt}`
-      window.open(url, '_blank', 'noopener,noreferrer')
+        + `&id=${encodeURIComponent(reportId)}&format=${fmt}&download=1`
+      // 用隐藏 <a> 触发附件下载：不新开空白标签页，下载文件名取服务端
+      // Content-Disposition（report_<task>_<ts>.<ext>）。
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = name
+      anchor.rel = 'noopener'
+      anchor.style.display = 'none'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
       return true
     },
   })
