@@ -398,6 +398,19 @@ export const PENDING_LIMITS = {
   confirmBatch: 8,
 } as const
 
+/**
+ * Snapshot retention (B3/C12). Every mutation snapshots the whole package
+ * into `history/v<N>/`; without a cap an actively tuned expert accumulates
+ * directories (and `versions.json` entries) without bound — the bird-crime
+ * pilot hit 90 snapshots in two weeks. Above the cap the OLDEST snapshot
+ * directories are pruned right after a successful snapshot, and the index is
+ * trimmed in lock-step so the UI list and the rollback-able set stay equal.
+ * Rollback to a pruned version answers the existing「版本快照不存在」fault.
+ */
+export const HISTORY_LIMITS = {
+  snapshotsPerExpert: 30,
+} as const
+
 export const KNOWLEDGE_TYPES: readonly KnowledgeEntryType[] = ['slang', 'clueType', 'methodology', 'discipline', 'other']
 
 /** Built-in ids retired by the 2026-12 case-type refactor. Upgraded
@@ -482,6 +495,30 @@ export function parseKnowledgeEntry(value: unknown): KnowledgeEntry | { error: s
 /** Duplicate key so `黑话 + "6460"` and `黑话 + " 6460 "` collide. */
 export function knowledgeKey(type: string, title: string): string {
   return `${type}::${title.trim().toLowerCase()}`
+}
+
+/**
+ * C13 复核提示：无命中（模型从没经 bcp_expert_kb 取过）且长期未更新的
+ * 知识条目，可能已经过时——在 detail 抽条上标「建议复核」。只提示不自动
+ * 处理（知识人审闸纪律）；updatedAt 由每次编辑刷新，天然就是复核锚点。
+ */
+export const KNOWLEDGE_REVIEW = {
+  /** 条目 updatedAt 距今超过该天数且无命中 → 建议复核。 */
+  staleDays: 90,
+} as const
+
+/** C13: stale = never tool-hit AND untouched for > staleDays. Pure function
+ * so routes.ts detail and any future consumer share one threshold. */
+export function staleKnowledgeIds(entries: KnowledgeEntry[], hits: ReadonlyMap<string, number>, nowMs: number = Date.now()): Set<string> {
+  const cutoff = nowMs - KNOWLEDGE_REVIEW.staleDays * 24 * 60 * 60 * 1000
+  const stale = new Set<string>()
+  for (const entry of entries) {
+    const hit = hits.get(entry.id) ?? 0
+    if (hit > 0) continue
+    const updated = Date.parse(entry.updatedAt)
+    if (Number.isFinite(updated) && updated < cutoff) stale.add(entry.id)
+  }
+  return stale
 }
 
 /**
@@ -682,13 +719,50 @@ export class ExpertStore {
         ? readJson(JSON.parse(readFileSync(indexPath, 'utf8'))) : undefined
       const versions = Array.isArray(index?.versions) ? index.versions : []
       versions.push({ version: record.version, savedAt: now(), note })
+      // C12 保留策略：索引先裁剪（目录裁剪失败时二者口径仍一致）。
+      const kept = versions.slice(-HISTORY_LIMITS.snapshotsPerExpert)
       const tmp = join(historyDir, 'versions.json.tmp')
-      writeFileSync(tmp, JSON.stringify({ versions: versions.slice(-100) }, null, 2) + '\n', 'utf8')
+      writeFileSync(tmp, JSON.stringify({ versions: kept }, null, 2) + '\n', 'utf8')
       renameSync(tmp, indexPath)
+      this.pruneHistory(id, historyDir, kept)
     } catch {
       return '创建版本快照失败'
     }
     return record.version
+  }
+
+  /**
+   * C12: delete snapshot directories that fell off the retained index.
+   *
+   * Runs best-effort AFTER the index has been trimmed, so a locked directory
+   * (Windows AV scan, open editor) only means that version's files linger on
+   * disk — the UI list and the rollback-able set stay equal either way.
+   * `v1`-style names only: `versions.json.tmp` and stray files never match.
+   */
+  private pruneHistory(id: string, historyDir: string, kept: unknown[]): void {
+    const keep = new Set(
+      kept.flatMap(item => {
+        const version = readJson(item)?.version
+        return typeof version === 'number' ? [`v${version}`] : []
+      }),
+    )
+    let entries: string[]
+    try {
+      entries = readdirSync(historyDir, { withFileTypes: true })
+        .filter(item => item.isDirectory() && /^v\d+$/u.test(item.name))
+        .map(item => item.name)
+    } catch {
+      return
+    }
+    for (const name of entries) {
+      if (keep.has(name)) continue
+      try {
+        rmSync(join(historyDir, name), { recursive: true, force: true })
+        console.info('[experts] 快照超限裁剪 id=%s dir=%s（保留 %d 个）', id, name, keep.size)
+      } catch {
+        // Locked/pruned-failed directory stays; the index no longer lists it.
+      }
+    }
   }
 
   /** Snapshot current state, apply `mutate`, persist with version+1. */

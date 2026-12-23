@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { EngineError } from './engine.ts'
 import { CaseError } from './cases.ts'
 import type { ExpertResult, ExpertStore } from './experts.ts'
-import { countOccurrences as expertsCountOccurrences } from './experts.ts'
+import { countOccurrences as expertsCountOccurrences, staleKnowledgeIds } from './experts.ts'
 import { knowledgeInjectionReport, renderExpertGuidance } from './expert-guidance.ts'
 
 // ── 业务版本号（单一真源）──────────────────────────────────────────────────
@@ -3680,10 +3680,15 @@ async function handleExpertsApi(
     // 运维侧 REST 搜索不计入（C3 口径隔离）。
     const ownIds = new Set(expert.knowledge.map(entry => entry.id))
     const kbHits = seats.experts.knowledgeHits().filter(hit => ownIds.has(hit.entryId))
+    // C13 复核提示：无工具命中且 >90 天未更新的条目 → reviewHints（id 列表）。
+    // 只提示不自动处理；前端在知识条目卡上渲染「建议复核」徽标。
+    const hitMap = new Map(kbHits.map(hit => [hit.entryId, hit.hits]))
+    const reviewHints = [...staleKnowledgeIds(expert.knowledge, hitMap)]
     sendJson(res, 200, {
       expert,
       versions: seats.experts.versions(id),
       ...(kbHits.length > 0 ? { kbHits } : {}),
+      ...(reviewHints.length > 0 ? { reviewHints } : {}),
       ...(injected === undefined ? {} : { injected }),
     })
     return

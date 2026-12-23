@@ -1268,6 +1268,9 @@ function ExpertDetailSheet(props: {
   // C7 效果评估：模型经 bcp_expert_kb 实际检索命中的条目计数（entryId → hits）。
   // 仅展示，不落库；旧服务端无此字段时为空 Map，卡片不显示徽标。
   const [kbHits, setKbHits] = useState<Map<string, number>>(new Map())
+  // C13 复核提示：无命中且 >90 天未更新的条目 id 列表（服务端 staleKnowledgeIds 判定）。
+  // 仅展示；旧服务端无此字段时为空 Set，卡片不显示徽标。
+  const [reviewHints, setReviewHints] = useState<Set<string>>(new Set())
   const [tab, setTab] = useState<'prompt' | 'guidance'>('prompt')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -1283,6 +1286,8 @@ function ExpertDetailSheet(props: {
       setKbHits(new Map(hitsPayload
         .filter(hit => typeof hit.entryId === 'string' && typeof hit.hits === 'number')
         .map(hit => [hit.entryId as string, hit.hits as number])))
+      const reviewPayload = Array.isArray(payload.reviewHints) ? payload.reviewHints as unknown[] : []
+      setReviewHints(new Set(reviewPayload.filter((id): id is string => typeof id === 'string')))
       const audit = await callApi('/bcp/api/audit?action=expert.*&limit=200')
       const entries = (Array.isArray(audit.entries) ? audit.entries : []) as AuditEntry[]
       setLogs(entries.filter(entry => entry['expert'] === props.id))
@@ -1521,6 +1526,11 @@ function ExpertDetailSheet(props: {
                                 <span title="模型经 bcp_expert_kb 检索实际命中该条目的次数（本次服务运行内累计）"
                                   style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
                                     borderRadius: 999, padding: '1px 8px' }}>命中 {kbHits.get(entry.id)}</span>
+                              )}
+                              {reviewHints.has(entry.id) && (
+                                <span title="该条目超过 90 天未更新，且模型从未经 bcp_expert_kb 检索命中——可能已过时，建议人工复核（只提示，不做自动处理）"
+                                  style={{ fontSize: 11, color: '#b45309', background: 'rgba(217,119,6,.1)',
+                                    borderRadius: 999, padding: '1px 8px' }}>建议复核</span>
                               )}
                               {entry.tags.map(tag => (
                                 <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
