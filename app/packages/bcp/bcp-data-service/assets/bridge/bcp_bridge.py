@@ -6287,6 +6287,15 @@ def _op_save_clue(req: dict) -> dict:
     session_id = str(request.get("session_id") or "").strip()
     if session_id:
         finding["session_id"] = session_id
+    # 产出这条线索的专家（C6 溯源埋点）：工具层从会话绑定解析，形状
+    # {expertId, version}。无绑定时不写键，人工录入路径自然为空。
+    expert_binding = request.get("expert_binding")
+    if isinstance(expert_binding, dict) and str(expert_binding.get("expertId") or "").strip():
+        finding["expert_binding"] = {
+            "expertId": str(expert_binding.get("expertId")).strip(),
+            "version": expert_binding.get("version")
+            if isinstance(expert_binding.get("version"), int) else None,
+        }
     if when_norm is not None:
         finding["when_normalized"] = when_norm
     # 写侧自检（不是闸）：who 里串了两个人且 with_whom 空 → 图谱会把两人画成一个点。

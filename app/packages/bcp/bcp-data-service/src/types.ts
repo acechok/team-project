@@ -947,6 +947,12 @@ export interface ClueDraft {
    * its own execution context; a caller cannot attribute a clue to another run.
    */
   session_id?: string
+  /**
+   * The expert that produced this clue (C6 溯源埋点), `{expertId, version}` —
+   * filled by the tool from the session's expert binding, never by the model.
+   * Effect evaluation (B2/C7) reads it to attribute filed clues to experts.
+   */
+  expert_binding?: { expertId: string; version?: number }
   /** 线索要素：三底线（who/what/violation，桥接校验缺一拒收）+ 四加分。 */
   who?: string
   what?: string

@@ -45,13 +45,22 @@ export interface ExpertRow {
 const CATALOGUE_TTL_MS = 5000
 let catalogueCache: { at: number, rows: ExpertRow[] } | undefined
 
-/** Fetch (with a short cache) the expert catalogue; shared with the composer chip. */
-export async function expertCatalogue(): Promise<ExpertRow[]> {
-  if (catalogueCache !== undefined && Date.now() - catalogueCache.at < CATALOGUE_TTL_MS) {
-    return catalogueCache.rows
+/**
+ * Fetch (with a short cache) the expert catalogue; shared with the composer chip.
+ * @param families - optional GAB family codes (module_code 前两位口径，如 `02`/`03`):
+ * the server stable-sorts matching experts first (C8 推荐排序); omission keeps
+ * the default builtin-first/name order.
+ */
+export async function expertCatalogue(families?: readonly string[]): Promise<ExpertRow[]> {
+  const cached = catalogueCache
+  if (cached !== undefined && Date.now() - cached.at < CATALOGUE_TTL_MS) {
+    return cached.rows
   }
   try {
-    const response = await fetch('/bcp/api/experts', { headers: { accept: 'application/json' } })
+    const query = families !== undefined && families.length > 0
+      ? `?families=${encodeURIComponent([...new Set(families)].join(','))}`
+      : ''
+    const response = await fetch(`/bcp/api/experts${query}`, { headers: { accept: 'application/json' } })
     if (!response.ok) return catalogueCache?.rows ?? []
     const payload = await response.json() as { experts?: unknown }
     if (!Array.isArray(payload.experts)) return catalogueCache?.rows ?? []
@@ -64,6 +73,54 @@ export async function expertCatalogue(): Promise<ExpertRow[]> {
     return rows
   } catch {
     return catalogueCache?.rows ?? []
+  }
+}
+
+/** Family codes of the packages a session reads, cached briefly per session. */
+const FAMILIES_TTL_MS = 60_000
+const familiesCache = new Map<string, { at: number, families: string[] }>()
+
+/** Loose module-summary shape the modules endpoint returns (subset we read). */
+interface ModuleSummaryLike {
+  module_code?: unknown
+}
+
+/**
+ * GAB data families of the session's bound evidence (C8): primary task only —
+ * the package the session was opened on decides the recommendation skew; a
+ * 串并案 fan-out would re-rank on every secondary package. Best-effort: any
+ * failure (unbound session, visibility, old server) yields [] and the picker
+ * falls back to the default order.
+ */
+export async function sessionFamilies(sessionId: string): Promise<string[]> {
+  const cached = familiesCache.get(sessionId)
+  if (cached !== undefined && Date.now() - cached.at < FAMILIES_TTL_MS) {
+    return cached.families
+  }
+  try {
+    const scopeResponse = await fetch(`/bcp/api/scope?session=${encodeURIComponent(sessionId)}`,
+      { headers: { accept: 'application/json' } })
+    if (!scopeResponse.ok) return cached?.families ?? []
+    const scope = await scopeResponse.json() as { task_ids?: unknown }
+    const taskIds = Array.isArray(scope.task_ids)
+      ? scope.task_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : []
+    const primary = taskIds[0]
+    if (primary === undefined) return cached?.families ?? []
+    const modulesResponse = await fetch(`/bcp/api/modules?task=${encodeURIComponent(primary)}`,
+      { headers: { accept: 'application/json' } })
+    if (!modulesResponse.ok) return cached?.families ?? []
+    const payload = await modulesResponse.json() as { modules?: unknown }
+    const modules = Array.isArray(payload.modules) ? payload.modules as ModuleSummaryLike[] : []
+    // 口径：module_code 前 2 位 = GAB 族号（020500 → '02'）；ModuleSummary.family
+    // 是 legacy 五族字符串，与 expert.moduleFamilies 不同口径，不可混用。
+    const families = [...new Set(modules
+      .map(module => typeof module.module_code === 'string' ? module.module_code.slice(0, 2) : '')
+      .filter(code => code.length === 2))]
+    familiesCache.set(sessionId, { at: Date.now(), families })
+    return families
+  } catch {
+    return cached?.families ?? []
   }
 }
 
@@ -97,7 +154,10 @@ export function registerExpertCommand(ctx: ClientContext, t: (key: ForensicsLoca
           noResults: t('expertNoResult' as ForensicsLocaleKey),
         }),
         options: async (session: ClientSessionContext) => {
-          const rows = await expertCatalogue()
+          // C8 推荐排序：按本会话检材的数据族把对口专家排前（失败静默回退原序）。
+          const [rows] = await Promise.all([
+            expertCatalogue(await sessionFamilies(session.sessionId)),
+          ])
           const bound = boundExpertOf(session.sessionId)
           const general: SelectOption = {
             id: '__general__',

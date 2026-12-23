@@ -3543,6 +3543,16 @@ async function handleExpertsApi(
       ...expert,
       pendingCount: seats.experts.pendingList(expert.id).length,
     }))
+    // C8 数据族推荐排序：`?families=02,03`（GAB 族号，模块码前两位口径）按
+    // moduleFamilies 交集数稳定降序，次级键保持 builtin 优先 / 名称序——同分
+    // 专家顺序不变，UI 不会因一次请求抖动。无参或全空时保持原排序。
+    const families = [...new Set((params.get('families') ?? '')
+      .split(',').map(f => f.trim()).filter(f => f.length > 0))]
+    if (families.length > 0) {
+      const rank = new Map(experts.map(expert => [expert.id,
+        new Set(expert.match.moduleFamilies).intersection(new Set(families)).size]))
+      experts.sort((left, right) => (rank.get(right.id) ?? 0) - (rank.get(left.id) ?? 0))
+    }
     sendJson(res, 200, { experts })
     return
   }
@@ -3665,9 +3675,15 @@ async function handleExpertsApi(
         expert.id, injected.entries, injected.total, injected.truncated.length,
         injected.clipped.length, injected.chars, injected.sectionCap)
     }
+    // C7 效果评估：模型经 bcp_expert_kb 实际检索命中的知识条目计数
+    // （进程生命周期，重启归零）。计数器全店共享，按本专家条目 id 过滤后回传；
+    // 运维侧 REST 搜索不计入（C3 口径隔离）。
+    const ownIds = new Set(expert.knowledge.map(entry => entry.id))
+    const kbHits = seats.experts.knowledgeHits().filter(hit => ownIds.has(hit.entryId))
     sendJson(res, 200, {
       expert,
       versions: seats.experts.versions(id),
+      ...(kbHits.length > 0 ? { kbHits } : {}),
       ...(injected === undefined ? {} : { injected }),
     })
     return

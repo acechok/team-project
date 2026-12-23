@@ -1265,6 +1265,9 @@ function ExpertDetailSheet(props: {
   const [logs, setLogs] = useState<AuditEntry[]>([])
   const [pending, setPending] = useState<PendingEntryView[]>([])
   const [guidance, setGuidance] = useState('')
+  // C7 效果评估：模型经 bcp_expert_kb 实际检索命中的条目计数（entryId → hits）。
+  // 仅展示，不落库；旧服务端无此字段时为空 Map，卡片不显示徽标。
+  const [kbHits, setKbHits] = useState<Map<string, number>>(new Map())
   const [tab, setTab] = useState<'prompt' | 'guidance'>('prompt')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -1276,6 +1279,10 @@ function ExpertDetailSheet(props: {
       const payload = await callApi(`/bcp/api/experts/detail?id=${encodeURIComponent(props.id)}`)
       setExpert(toRowView((payload.expert ?? {}) as Record<string, unknown>))
       setVersions(Array.isArray(payload.versions) ? payload.versions as ExpertVersionView[] : [])
+      const hitsPayload = Array.isArray(payload.kbHits) ? payload.kbHits as { entryId: unknown, hits: unknown }[] : []
+      setKbHits(new Map(hitsPayload
+        .filter(hit => typeof hit.entryId === 'string' && typeof hit.hits === 'number')
+        .map(hit => [hit.entryId as string, hit.hits as number])))
       const audit = await callApi('/bcp/api/audit?action=expert.*&limit=200')
       const entries = (Array.isArray(audit.entries) ? audit.entries : []) as AuditEntry[]
       setLogs(entries.filter(entry => entry['expert'] === props.id))
@@ -1510,6 +1517,11 @@ function ExpertDetailSheet(props: {
                               <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999,
                                 background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{knowledgeTypeLabel(entry.type)}</span>
                               <b style={{ fontSize: 13 }}>{entry.title}</b>
+                              {(kbHits.get(entry.id) ?? 0) > 0 && (
+                                <span title="模型经 bcp_expert_kb 检索实际命中该条目的次数（本次服务运行内累计）"
+                                  style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
+                                    borderRadius: 999, padding: '1px 8px' }}>命中 {kbHits.get(entry.id)}</span>
+                              )}
                               {entry.tags.map(tag => (
                                 <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
                               ))}

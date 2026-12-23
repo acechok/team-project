@@ -492,6 +492,25 @@ async function resolveScope(ctx: Context, agent: Agent | undefined): Promise<str
 }
 
 /**
+ * The expert bound to this session, as a `ClueDraft.expert_binding` spread —
+ * C6 溯源埋点: filed clues carry `{expertId, version}` so effect evaluation can
+ * attribute output to the bound specialist. Resolved from the session binding
+ * (the same prompt-authoritative source as the guidance section); the model can
+ * neither name nor forge it, and an unbound/deleted expert spreads nothing.
+ */
+function expertBindingFor(
+  ctx: Context,
+  sessionId: string,
+): { expert_binding?: { expertId: string; version: number } } {
+  if (sessionId.length === 0) return {}
+  const expertId = ctx.bcp.boundExpertId(sessionId)
+  if (expertId === undefined) return {}
+  const expert = ctx.bcp.experts.get(expertId)
+  if (expert === undefined) return {}
+  return { expert_binding: { expertId: expert.id, version: expert.version } }
+}
+
+/**
  * Narrow a session's scope to a subset the model named.
  *
  * The model may ask for `task_ids` to compare two packages; it must never use
@@ -774,6 +793,9 @@ function registerBcpTools(ctx: Context): void {
           // 归属这条会话：复核时才能把「本轮结论」与「线索库已有材料」分开。
           // 取自工具自身的执行上下文，调用方无法冒充别的会话。
           ...(exec.agent === undefined ? {} : { session_id: String(exec.agent.session.id) }),
+          // 溯源到产出这条线索的专家（C6 效果评估埋点）：同样取自执行上下文
+          // 的会话绑定，模型无法声明或伪造。未绑定专家时自然缺省。
+          ...expertBindingFor(ctx, exec.agent?.session.id ?? ''),
           ...(args.source === undefined ? {} : { source: args.source }),
           ...(args.rationale === undefined ? {} : { rationale: args.rationale }),
           ...(args.status === undefined ? {} : { status: args.status }),

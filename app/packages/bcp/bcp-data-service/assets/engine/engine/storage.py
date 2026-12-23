@@ -1218,6 +1218,10 @@ class RecordStore:
                         "from", "question", "category", "ai_model", "cross_refs",
                         # 产出这条线索的分析会话：把「本轮结论」与「线索库已有的材料」分开。
                         "session_id",
+                        # 产出这条线索的专家（C6 溯源埋点）：{expertId, version}。
+                        # 效果评估（B2/C7）用它回答「绑了专家的会话产出了多少线索」；
+                        # 与 session_id 一样走 extra JSON，读路径 _clue_from_row 自动回传。
+                        "expert_binding",
                         # 线索要素结构化（线索价值重构 P1）：三底线 + 四加分。
                         # narrative 是派生的一句话陈述，落库前由桥接生成。
                         "who", "what", "violation", "when", "where",
