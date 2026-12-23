@@ -23,6 +23,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { EngineError } from './engine.ts'
 import { CaseError } from './cases.ts'
 import type { ExpertResult, ExpertStore } from './experts.ts'
+import { countOccurrences as expertsCountOccurrences } from './experts.ts'
 import { knowledgeInjectionReport, renderExpertGuidance } from './expert-guidance.ts'
 
 // ── 业务版本号（单一真源）──────────────────────────────────────────────────
@@ -464,22 +465,10 @@ function stringList(value: unknown): string[] {
 }
 
 /**
- * 子串出现次数（不重叠，大小写由调用方先归一）。
- *
- * 只用来给知识库检索排序：命中在标题里的条目比只在正文深处命中的更相关。
- * 用 indexOf 循环而不是正则，避免关键词里的 `.*`、`(` 之类把检索打成异常。
+ * （实现已迁往 experts.ts 并导出——知识检索收敛为单一计分实现后原函数随迁，
+ * 此处保留别名以维持本文件内 knowledge/search 端点的既有计分展示代码不变。）
  */
-function countOccurrences(haystack: string, needle: string): number {
-  if (needle.length === 0 || haystack.length === 0) return 0
-  let count = 0
-  let from = 0
-  for (;;) {
-    const at = haystack.indexOf(needle, from)
-    if (at < 0) return count
-    count += 1
-    from = at + needle.length
-  }
-}
+const countOccurrences = expertsCountOccurrences
 
 /** Numeric query parameter, undefined when absent or not a finite number. */
 function numberParam(params: URLSearchParams, key: string): number | undefined {
@@ -3696,6 +3685,10 @@ async function handleExpertsApi(
   // 超出预算的条目现在以「id｜标题｜标签」索引进提示词，模型据此判断哪条值得
   // 回查，再打这个接口拿全文。只做子串匹配（一个专家的条目上限 200 条，全表扫
   // 是微秒级），不建索引、不分词——与 `mediaSearch` 的取舍同源。
+  // C3：计分检索已收敛为 experts.searchKnowledge 单一实现（REST 与工具共用，
+  // 口径不漂移）；REST 端点保留独立计分展示 score 字段（前端历史契约），命中
+  // 统计只针对模型推理中的工具调用（expertKbSearch countHits=true）——运维/
+  // 前端的手工查询不污染「模型实际依赖哪些条目」的效果评估口径。
   if (tail === 'knowledge/search' && req.method === 'GET') {
     const expertId = (params.get('expert') ?? '').trim()
     if (expertId.length === 0) {

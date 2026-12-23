@@ -20,12 +20,13 @@ import type {
   TermMineResult, GroupSendersResult,
   PivotSpec, PivotResult, AnomalyDetectSpec, AnomalyDetectResult, TimeSeriesSpec, TimeSeriesResult,
   ReadDocumentResult, TimelineSpec, TimelineResult, RunCodeResult,
+  KnowledgeEntry,
 } from '@deepseek-ai/dsh-bcp-data-service'
 import { toolClue } from './clue-view.ts'
 import {
   CHAIN_OUTPUT_SCHEMA, CLUE_CONFIDENCE, CLUE_PAGE_OUTPUT_SCHEMA, CLUE_STATUS, ERROR_SCHEMA, KB_SCOPE,
   EVIDENCE_GROUP_BYS, EVIDENCE_QUERY_OPS, PRIOR_WORK_OUTPUT_SCHEMA, QUERY_OUTPUT_SCHEMA,
-  STATS_OUTPUT_SCHEMA, KB_SEARCH_OUTPUT_SCHEMA, REPORT_OUTPUT_SCHEMA, SAVED_CLUE_OUTPUT_SCHEMA,
+  STATS_OUTPUT_SCHEMA, KB_SEARCH_OUTPUT_SCHEMA, EXPERT_KB_OUTPUT_SCHEMA, REPORT_OUTPUT_SCHEMA, SAVED_CLUE_OUTPUT_SCHEMA,
   CORROBORATE_OUTPUT_SCHEMA,
   MONEY_FLOW_OUTPUT_SCHEMA, ENTITY_LINK_OUTPUT_SCHEMA, EVENT_WINDOW_OUTPUT_SCHEMA, NETWORK_MINING_OUTPUT_SCHEMA,
   ANOMALY_OUTPUT_SCHEMA, TERM_MINE_OUTPUT_SCHEMA, GROUP_SENDERS_OUTPUT_SCHEMA,
@@ -162,6 +163,13 @@ const KB_SEARCH_DESCRIPTION =
   'Search the reference knowledge base for interpretation aid: slang meanings, criminal-law summaries, '
   + 'case-experience notes and platform data notes. Reference material only - it is not case evidence and '
   + 'must never be cited as a record; use it to understand what you observe in the evidence.'
+
+const EXPERT_KB_DESCRIPTION =
+  'Search the knowledge base of the expert CURRENTLY BOUND to this session (涉鸟/诈骗等专项研判经验, distilled '
+  + 'from past case reviews). The system prompt carries only the first ~20 entries in full plus an index of the '
+  + 'rest (id｜title｜tags) - use this tool to retrieve the FULL text of any indexed entry by its id or any '
+  + 'keyword. Returns complete entry bodies. Reference material only, never case evidence. Unbound sessions '
+  + 'return a hint to bind an expert first.'
 
 const MONEY_FLOW_DESCRIPTION =
   'Extract EVERY money transfer deterministically (engine SQL over the transfer JSON, dedup by transfer id) - '
@@ -1044,6 +1052,45 @@ function registerBcpTools(ctx: Context): void {
           ...(args.scope === undefined ? {} : { scope: args.scope }),
           ...(args.limit === undefined ? {} : { limit: args.limit }),
         })
+      } catch (error: unknown) {
+        return toolError(error)
+      }
+    },
+  }))
+
+  registerTool(ctx, () => defineTool({
+    name: 'bcp_expert_kb',
+    description: EXPERT_KB_DESCRIPTION,
+    parameters: {
+      query: {
+        type: 'string',
+        required: true,
+        description: 'Keyword, entry id from the knowledge index (e.g. k1a2b3c4…), or short phrase to look up.',
+      },
+      limit: {
+        type: 'number',
+        description: 'Maximum entries to return; omission means 10 (hard cap). Each entry is returned in FULL.',
+      },
+    },
+    output: { schema: EXPERT_KB_OUTPUT_SCHEMA, render: renderValue },
+    async execute(args, exec): Promise<
+      { expert: string; version: number; total: number; entries: KnowledgeEntry[] } | BcpError
+    > {
+      if (exec.signal.aborted) return { code: 'cancelled', message: 'bcp_expert_kb was cancelled.' }
+      const sessionId = exec.agent?.session.id ?? ''
+      if (sessionId.length === 0) {
+        return { code: 'invalid_request', message: '无法定位当前分析会话。' }
+      }
+      const query = typeof args.query === 'string' ? args.query : ''
+      if (query.trim().length === 0) {
+        return { code: 'invalid_request', message: 'query 必须是非空关键词或索引条目 id。' }
+      }
+      try {
+        const result = ctx.bcp.expertKbSearch(sessionId, query, args.limit)
+        if ('error' in result) {
+          return { code: 'invalid_request', message: result.error }
+        }
+        return result
       } catch (error: unknown) {
         return toolError(error)
       }

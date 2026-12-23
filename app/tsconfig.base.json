@@ -383,6 +383,12 @@
       "@deepseek-ai/dsh-base": ["./packages/bundle/base/src"],
       "@deepseek-ai/dsh-bash-local": ["./packages/shell/bash-local/src"],
       "@deepseek-ai/dsh-bash-sandbox": ["./packages/shell/bash-sandbox/src"],
+      // bcp 包别名（手工补）：目录名 bcp-data-service/bcp-forensics-tool 与包名后缀
+      // 不一致，gen-tsconfig-paths 的 `dsh-<directory>` 规则生成不了，此前一直走
+      // node_modules symlink（解析到 ds111 部署树的 lib 产物而非本仓库源码）。
+      // forensics-tool 首次以 TS 类型引用 data-service 导出后暴露，须显式映射。
+      "@deepseek-ai/dsh-bcp-data-service": ["./packages/bcp/bcp-data-service/src"],
+      "@deepseek-ai/dsh-bcp-forensics-tool": ["./packages/bcp/bcp-forensics-tool/src"],
       "@deepseek-ai/dsh-brand": ["./packages/util/brand/src"],
       "@deepseek-ai/dsh-chunked-list": ["./packages/util/chunked-list/src"],
       "@deepseek-ai/dsh-cmdline": ["./packages/boot/cmdline/src"],

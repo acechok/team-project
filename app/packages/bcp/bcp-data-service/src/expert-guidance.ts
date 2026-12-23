@@ -43,6 +43,20 @@ export const GENERAL_ANALYSIS_DISCIPLINE = `分析路径由你决定——先摸
 工具自选：bcp_stats/bcp_query 等查询工具、bcp_run_code 写 Python 代码做跨模块关联/统计/正则挖掘（数据量大结论小的计算优先写代码，省去多轮拉取）、沙箱 shell 跑脚本均可。
 报告（bcp_export_report）必须含方向覆盖清单：查了什么、哪些方向无数据或 0 命中、各扫过哪些词。`
 
+/**
+ * 研判推理纪律（C5，B1）：绑定任意专家即生效，插在输出纪律之后、通用研判纪律
+ * 之前。五步把「定性判断」的推理结构显式化——其中第 3 步（反向无辜解释）是
+ * 此前纪律完全缺失的一环，直接对抗确认偏误型误报；第 5 步把 record_id 可追溯
+ * 要求从「落库时」提前到「对话输出时」。约 420 字，对窗口成本可忽略。
+ * 与 FR-11「专家是参考非脚本」一致：要求的是推理结构，不是结论话术。
+ */
+export const REASONING_DISCIPLINE = `对每个拟作出的定性/定级判断，按以下五步推进并在回复中体现推理结构（可合并陈述，不可省略）：
+1.【拆解】把问题拆成可查的子问题（谁/什么行为/什么时间窗/哪批数据族），说明先查哪个、为什么；
+2.【信号】关键信息分级采集：强信号（直接指向违法行为的原话/记录，附 record_id）、弱信号（间接关联：工具、话术、频次模式）、噪声（与案情无关的日常内容）——分别举代表性证据，宁缺毋滥；
+3.【反向解释】每个强信号至少给出一个备选无辜解释（如「红包」可能是借款、暗语可能是行业行话）并尝试用证据排除；排除不了就降级，不强行定性；
+4.【权衡】定级时给出对照：支持升级的证据 vs 支持降级的证据，各列要点，再给最终级别与一句话理由；
+5.【可追溯】结论句式固定「依据+引用」：每条结论挂 record_id 与逐字引文，用户可质疑后回查修正；引用不到原文的判断一律标注（推断，待核实）。`
+
 /** Grouping labels for the knowledge-base section, in render order. */
 const KNOWLEDGE_TYPE_LABELS: Record<KnowledgeEntryType, string> = {
   slang: '黑话/术语',
@@ -71,11 +85,14 @@ const KNOWLEDGE_SECTION_CAP = 6_000
  */
 const KNOWLEDGE_INDEX_CAP = 1_200
 
-/** 索引块收尾的指引句：不写这句，模型不知道索引里的 id 能用什么取全文。 */
+/** 索引块收尾的指引句：不写这句，模型不知道索引里的 id 能用什么取全文。
+ * C4（B1）：模型在工具环内没有 HTTP 能力（run_code 沙箱 import 白名单无网络
+ * 模块），原指引让模型调 REST 端点属「不可达指令」——被挤出条目的回查链路
+ * 实际断线。现改为指引已注册的 bcp_expert_kb 工具（expertId 由服务端从会话
+ * 绑定解析，模型无需也无法指定）。 */
 const KNOWLEDGE_INDEX_HINT = '── 未展开条目（只给索引，正文未进提示词）──\n'
-  + '下面每行是「id｜标题｜标签」。需要某条的原话/全文时，用专家知识库全文检索接口 '
-  + 'GET /bcp/api/experts/knowledge/search?expert=<专家id>&q=<关键词> 取（每条都是完整原文）；'
-  + '索引标题已足够判断相关性，不要凭标题臆测内容。'
+  + '下面每行是「id｜标题｜标签」。需要某条的原话/全文时，用 bcp_expert_kb 工具按条目 id 或关键词取回'
+  + '（每次至多 10 条完整原文，可直接引用）；索引标题已足够判断相关性，不要凭标题臆测内容。'
 
 /**
  * What actually reached the model's system prompt.
@@ -214,6 +231,9 @@ export function renderExpertGuidance(expert: ExpertRecord | undefined): string {
     '',
     '── 输出纪律（始终生效，覆盖所有专项专家）──',
     EXPERT_OUTPUT_DISCIPLINE,
+    '',
+    '── 研判推理纪律（始终生效）──',
+    REASONING_DISCIPLINE,
     '',
     '── 通用研判纪律（始终生效）──',
     GENERAL_ANALYSIS_DISCIPLINE,

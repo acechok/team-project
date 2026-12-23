@@ -582,6 +582,33 @@ export const KB_SEARCH_OUTPUT_SCHEMA = {
   }, ERROR_SCHEMA],
 } as const
 
+/** One full expert-knowledge entry returned by bcp_expert_kb (body unclipped). */
+const EXPERT_KB_ENTRY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    type: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    content: { type: 'string', required: true },
+    tags: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+/** One page of the bound expert's knowledge base (bcp_expert_kb). */
+export const EXPERT_KB_OUTPUT_SCHEMA = {
+  oneOf: [{
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      expert: { type: 'string', required: true },
+      version: { type: 'number', required: true },
+      total: { type: 'number', required: true },
+      entries: { type: 'array', required: true, items: EXPERT_KB_ENTRY_SCHEMA },
+    },
+  }, ERROR_SCHEMA],
+} as const
+
 /** Comparison an evidence query may apply to one column. */
 export const EVIDENCE_QUERY_OPS = [
   'eq', 'ne', 'contains', 'in', 'gt', 'gte', 'lt', 'lte', 'empty', 'notempty',

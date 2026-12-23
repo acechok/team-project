@@ -26,6 +26,7 @@ import { CaseError, CaseStore } from './cases.ts'
 import { UserStore } from './users.ts'
 import { ModelConfigStore } from './model-config.ts'
 import { ExpertStore } from './experts.ts'
+import type { KnowledgeEntry } from './experts.ts'
 import { syncSessionModels } from './session-model-mirror.ts'
 import type { PublicUser } from './users.ts'
 import type { ModelProfile } from './model-config.ts'
@@ -57,7 +58,7 @@ export type { PublicUser, UserRole } from './users.ts'
 export { ModelConfigStore } from './model-config.ts'
 export type { ModelProfile, ModelProfileView } from './model-config.ts'
 export { ExpertStore } from './experts.ts'
-export type { ExpertRecord, ExpertMatch, ExpertInput, ExpertResult } from './experts.ts'
+export type { ExpertRecord, ExpertMatch, ExpertInput, ExpertResult, KnowledgeEntry } from './experts.ts'
 export { registerEvidenceCenterRoutes } from './routes.ts'
 export type { EvidenceCenterSource } from './routes.ts'
 
@@ -2698,6 +2699,36 @@ export class BcpDataService extends Service {
   async kbSearch(request: KbSearchRequest): Promise<KbPage> {
     const engine = await this.ensureEngine()
     return await engine.request({ op: 'kbSearch', ...request }) as KbPage
+  }
+
+  /**
+   * Search the **bound expert's** knowledge base (C1/C2, B1).
+   *
+   * The expert id is resolved from the session binding — never from tool
+   * arguments — so the model can neither address another analyst's expert nor
+   * probe the catalogue. Returns full entry texts (this is the retrieval leg
+   * of the >20-entry knowledge index: the prompt carries only
+   * `id｜标题｜标签` rows, this tool carries the bodies) plus the expert id
+   * and version for citation. Hit counting lives in the store
+   * (`searchKnowledge` with countHits=true) so the detail endpoint can report
+   * which entries the model actually relies on.
+   * @param sessionId - the analysis session whose expert binding to consult.
+   * @param query - keyword/phrase; empty queries return an empty page.
+   * @param limit - optional hit cap, hard-capped at 10.
+   */
+  expertKbSearch(sessionId: string, query: string, limit?: number):
+    { expert: string; version: number; total: number; entries: KnowledgeEntry[] } | { error: string } {
+    const expertId = this.expertBindings.get(sessionId)
+    if (expertId === undefined) {
+      return { error: '当前会话未绑定专家。请先在分析面板通过「＋ → 专家」绑定，再检索其知识库。' }
+    }
+    const expert = this.experts.get(expertId)
+    if (expert === undefined) {
+      return { error: '绑定的专家已不存在（可能已被删除）' }
+    }
+    const result = this.experts.searchKnowledge(expertId, query, limit ?? 10, true)
+    if ('error' in result) return result
+    return { expert: expert.id, version: expert.version, total: result.length, entries: result }
   }
 
   /** Cross-module corroboration sweep: one hint, every data family, silence reported. */

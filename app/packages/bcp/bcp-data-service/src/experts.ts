@@ -364,6 +364,25 @@ function warnIfTrashBloat(): void {
 /** Package files that participate in version snapshots. */
 const PACKAGE_FILES = ['expert.json', 'prompt.md', 'knowledge.json'] as const
 
+/**
+ * 子串出现次数（不重叠，大小写由调用方先归一）。
+ *
+ * 只用来给知识库检索排序：命中在标题里的条目比只在正文深处命中的更相关。
+ * 用 indexOf 循环而不是正则，避免关键词里的 `.*`、`(` 之类把检索打成异常。
+ * （原属 routes.ts；知识检索改为 experts.ts 单一实现后随迁至此并导出。）
+ */
+export function countOccurrences(haystack: string, needle: string): number {
+  if (needle.length === 0 || haystack.length === 0) return 0
+  let count = 0
+  let from = 0
+  for (;;) {
+    const at = haystack.indexOf(needle, from)
+    if (at < 0) return count
+    count += 1
+    from = at + needle.length
+  }
+}
+
 /** Hard caps that keep a knowledge base from ballooning the system prompt. */
 export const KNOWLEDGE_LIMITS = {
   entriesPerExpert: 200,
@@ -1051,6 +1070,58 @@ export class ExpertStore {
     this.pending.set(id, pool.filter(entry => !entryIds.includes(entry.id)))
     this.savePending(id)
     return dropped.length
+  }
+
+  /** Knowledge-retrieval hit counter (C7 效果评估): one process-lifetime Map,
+   * incremented by {@link searchKnowledge} and surfaced through the detail
+   * endpoint. Resets on restart by design — retrieval is an in-reasoning act,
+   * and persisting would add write amplification to every knowledge read. */
+  private readonly entryHits = new Map<string, number>()
+
+  /** Read-only view of the hit counter, oldest-insertion first. */
+  knowledgeHits(): Array<{ entryId: string, hits: number }> {
+    return [...this.entryHits.entries()].map(([entryId, hits]) => ({ entryId, hits }))
+  }
+
+  /**
+   * Search one expert's knowledge base (C1/C3 共用实现).
+   *
+   * Scored substring match: title hits weigh 3, tag hits 2, body hits 1 —
+   * the same weighting the REST `knowledge/search` endpoint has always used.
+   * Both entry points call this one function so the two surfaces cannot
+   * drift apart. Full entry objects come back (the model needs the whole
+   * text); `limit` stays small so a mid-reasoning call cannot re-inflate the
+   * context into the "long document" the index block just avoided.
+   *
+   * Empty query returns [] (the model should search with a term, not browse).
+   * `countHits=true` (the model's in-reasoning tool path) bumps the hit
+   * counter of every consumed entry so the detail endpoint can show which
+   * entries the model actually relies on; the REST endpoint passes false so
+   * manual/frontend lookups never pollute that effectiveness metric.
+   */
+  searchKnowledge(expertId: string, query: string, limit: number, countHits: boolean): KnowledgeEntry[] | { error: string } {
+    const expert = this.records.get(expertId)
+    if (expert === undefined) return { error: '专家不存在' }
+    const needle = query.trim().toLowerCase()
+    if (needle.length === 0) return []
+    const capped = Number.isFinite(limit) && limit >= 1 ? Math.min(Math.floor(limit), 10) : 10
+    const hits = expert.knowledge
+      .map((entry) => {
+        const title = entry.title.toLowerCase()
+        const tags = entry.tags.join(' ').toLowerCase()
+        const body = entry.content.toLowerCase()
+        const score = countOccurrences(title, needle) * 3
+          + countOccurrences(tags, needle) * 2
+          + countOccurrences(body, needle)
+        return { entry, score }
+      })
+      .filter(hit => hit.score > 0)
+      .sort((left, right) => right.score - left.score)
+    const top = hits.slice(0, capped)
+    if (countHits) {
+      for (const hit of top) this.entryHits.set(hit.entry.id, (this.entryHits.get(hit.entry.id) ?? 0) + 1)
+    }
+    return top.map(hit => hit.entry)
   }
 
   /** Persist one pending pool atomically. Best effort: a lost write only
