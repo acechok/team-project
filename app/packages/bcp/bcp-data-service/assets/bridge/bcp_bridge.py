@@ -8745,6 +8745,56 @@ a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(30,78,14
 .toc li.lv3{padding-left:14px;font-size:13px;color:var(--ink2)}
 .toc a{color:var(--ink2);border:none;display:inline-block;padding:1px 0}
 .toc a:hover{color:var(--accent)}
+/* 线索引用与证据索引（正文中的 #N 可点击直达对应证据卡） */
+.clue-ref{display:inline-block;padding:0 5px;margin:0 1px;border-radius:4px;
+  background:var(--accent-soft);color:var(--accent);border:1px solid rgba(30,78,140,.22);
+  font-size:.92em;line-height:1.55;font-weight:600;white-space:nowrap;text-decoration:none;
+  border-bottom:1px solid rgba(30,78,140,.22)}
+.clue-ref:hover{background:var(--accent);color:#fff}
+.clue-index{margin-top:46px;padding-top:6px;border-top:2px dashed var(--line)}
+.clue-index .cnt{font-size:12.5px;font-weight:400;color:var(--ink3);margin-left:8px}
+.clue-card{margin:16px 0;padding:14px 18px 12px;border:1px solid var(--line);border-radius:9px;
+  background:#fcfdff;scroll-margin-top:16px;break-inside:avoid;page-break-inside:avoid}
+.clue-card:target{border-color:var(--accent);background:#fff;
+  box-shadow:0 0 0 3px rgba(30,78,140,.13)}
+.clue-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px}
+.clue-id{font-weight:700;color:var(--accent);font-size:14.5px;letter-spacing:.2px}
+.clue-tag{display:inline-block;padding:1px 7px;border-radius:4px;background:#eef2f7;
+  color:var(--ink2);font-size:12px;line-height:1.6;border:1px solid rgba(100,116,139,.18)}
+.clue-tag.high{background:#fde8e8;color:#b91c1c;border-color:rgba(185,28,28,.2)}
+.clue-tag.mid{background:#fef3c7;color:#92400e;border-color:rgba(146,64,14,.2)}
+.clue-tag.low{background:#e0f2fe;color:#075985;border-color:rgba(7,89,133,.2)}
+.clue-tag.retired{background:#fee2e2;color:#991b1b}
+.clue-meta{font-size:12.5px;color:var(--ink3)}
+.clue-back{margin-left:auto;font-size:12px;color:var(--ink3);border:none;text-decoration:none;
+  padding:1px 4px;border-radius:4px}
+.clue-back:hover{color:var(--accent);background:var(--accent-soft)}
+.clue-evidence{margin:6px 0 8px;padding:9px 12px;background:#f8fafc;border-left:3px solid var(--accent);
+  border-radius:0 5px 5px 0;font-size:14px;line-height:1.8;color:#334155}
+.clue-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:3px 18px;
+  margin:8px 0;font-size:13px;line-height:1.7}
+.clue-fields div{min-width:0}
+.clue-fields dt{font-weight:600;color:var(--ink2);display:inline}
+.clue-fields dt::after{content:"："}
+.clue-fields dd{display:inline;margin:0;color:#334155}
+.clue-note{margin:6px 0;font-size:13px;line-height:1.75;color:var(--ink2)}
+.clue-refs{margin:6px 0 0;font-size:12.5px;color:var(--ink2)}
+.clue-refs summary{cursor:pointer;color:var(--accent);outline:none}
+.clue-refs ul{margin:4px 0 0;padding-left:18px}
+.clue-refs li{word-break:break-all}
+.mermaid-refs{margin:-6px 0 14px;padding:2px 8px;font-size:12.5px;color:var(--ink2);text-align:center}
+.mermaid-refs .clue-ref{margin:0 2px}
+/* 关系图缩放工具条（由内联脚本挂载，无脚本时仍按原 pre 呈现） */
+.diagram-box{margin:14px 0;border:1px solid var(--line);border-radius:8px;overflow:hidden;
+  background:#fbfcfe}
+.diagram-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:6px 10px;
+  background:#f6f8fb;border-bottom:1px solid var(--line);font-size:12px;color:var(--ink2)}
+.diagram-bar .diagram-hint{margin-right:auto;color:var(--ink3)}
+.diagram-bar button{border:1px solid var(--line);background:#fff;border-radius:4px;
+  padding:2px 9px;font:inherit;cursor:pointer;color:var(--ink2);line-height:1.5}
+.diagram-bar button:hover{border-color:var(--accent);color:var(--accent)}
+.diagram-bar .zoom-val{min-width:44px;text-align:center;font-variant-numeric:tabular-nums}
+.diagram-box pre.mermaid{margin:0;border:none;border-radius:0;max-height:none}
 @media (max-width:760px){.doc{margin:0;border-radius:0;padding:26px 20px 34px}.toc ol{columns:1}}
 @page{margin:14mm 12mm}
 @media print{body{background:#fff;font-size:11pt}
@@ -8757,6 +8807,8 @@ a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(30,78,14
   table{font-size:9.5pt}
   th,td{border-color:#cbd5e1;min-width:0}
   pre.mermaid{overflow:visible;break-inside:avoid}
+  .clue-card{break-inside:avoid;page-break-inside:avoid}
+  .diagram-bar{display:none}
   pre{overflow:visible;white-space:pre-wrap;word-break:break-all}
   a{color:inherit;border:none}}
 """
@@ -8765,6 +8817,9 @@ _MD_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$")
 _MD_INLINE = re.compile(r"`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\s]+)\)")
 _MD_BOLD = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__")
 _MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+# 线索编号引用：#14 / 线索 #14 / (#1 #6 #16)。排除 &#123; 实体、路径片段与
+# 带前导零的数据编号（如 #06864）；是否真的成链接还要看 id 是否在证据索引里。
+_CLUE_REF_TOKEN = re.compile(r"(?<![0-9A-Za-z_&/])#([1-9]\d{0,5})(?![0-9A-Za-z])")
 
 
 def _is_table_sep(line: str) -> bool:
@@ -8781,8 +8836,13 @@ def _split_table_cells(line: str) -> list:
     return [cell.strip() for cell in s.split("|")]
 
 
-def _md_inline(text: str) -> str:
-    """Inline markdown (code, links, bold, italic) on an escaped text line."""
+def _md_inline(text: str, clue_ids=None) -> str:
+    """Inline markdown (code, links, bold, italic) on an escaped text line.
+
+    With clue_ids (set of real clue ids in the evidence index), standalone
+    `#N` tokens become anchor links to that index card — no link for numbers
+    that are not real clues (amounts, record fragments, etc.).
+    """
     slots: list = []
 
     def put(fragment: str) -> str:
@@ -8805,23 +8865,47 @@ def _md_inline(text: str) -> str:
     out = _esc(masked)
     out = _MD_BOLD.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", out)
     out = _MD_ITALIC.sub(r"<em>\1</em>", out)
+    if clue_ids:
+        def ref_link(match: "re.Match[str]") -> str:
+            cid = int(match.group(1))
+            if cid not in clue_ids:
+                return match.group(0)
+            return (f'<a class="clue-ref" href="#clue-{cid}" '
+                    f'title="跳转到线索 #{cid} 的证据">#{cid}</a>')
+        out = _CLUE_REF_TOKEN.sub(ref_link, out)
     for idx, fragment in enumerate(slots):
         out = out.replace(f"\x00{idx}\x00", fragment)
     return out
 
 
-def _md_to_html(md_text: str, mermaid: bool = False) -> str:
+def _referenced_clue_ids(text: str) -> list:
+    """Distinct `#N` clue ids in first-appearance order (canonical ints)."""
+    seen: set = set()
+    ordered: list = []
+    for match in _CLUE_REF_TOKEN.finditer(str(text or "")):
+        cid = int(match.group(1))
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered
+
+
+def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
     """Practical markdown → HTML for free-form report bodies authored by the model.
 
     Supports headings, paragraphs, lists, tables, blockquotes, fenced code,
     horizontal rules, inline code/bold/italic/links and mermaid fences. Every
     piece of text is HTML-escaped before formatting; unknown markdown syntax
-    degrades to readable paragraphs instead of being dropped.
+    degrades to readable paragraphs instead of being dropped. `clue_ids`
+    linkifies `#N` references to evidence-index anchors.
     """
     lines = str(md_text or "").replace("\r\n", "\n").split("\n")
     out: list = []
     total = len(lines)
     i = 0
+
+    def inline(text: str) -> str:
+        return _md_inline(text, clue_ids=clue_ids)
 
     def block_start(idx: int) -> bool:
         s = lines[idx].strip()
@@ -8861,6 +8945,13 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
             code = "\n".join(buf)
             if lang == "mermaid" and mermaid:
                 out.append(f'<pre class="mermaid">{_esc(code)}</pre>')
+                refs = [cid for cid in _referenced_clue_ids(code)
+                        if clue_ids and cid in clue_ids]
+                if refs:
+                    links = "".join(
+                        f'<a class="clue-ref" href="#clue-{cid}" '
+                        f'title="跳转到线索 #{cid} 的证据">#{cid}</a>' for cid in refs)
+                    out.append(f'<div class="mermaid-refs">图中涉及线索：{links}</div>')
             else:
                 cls = f' class="language-{_esc(lang)}"' if lang and lang != "text" else ""
                 out.append(f"<pre><code{cls}>{_esc(code)}</code></pre>")
@@ -8868,7 +8959,7 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
         heading = re.match(r"^(#{1,6})\s+(.*)$", s)
         if heading:
             level = len(heading.group(1))
-            out.append(f"<h{level}>{_md_inline(heading.group(2).strip())}</h{level}>")
+            out.append(f"<h{level}>{inline(heading.group(2).strip())}</h{level}>")
             i += 1
             continue
         if re.match(r"^([-*_])(\s*\1){2,}$", s):
@@ -8880,7 +8971,8 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
             while i < total and lines[i].strip().startswith(">"):
                 buf.append(re.sub(r"^\s*>\s?", "", lines[i]))
                 i += 1
-            out.append("<blockquote>" + _md_to_html("\n".join(buf), mermaid=mermaid)
+            out.append("<blockquote>" + _md_to_html("\n".join(buf), mermaid=mermaid,
+                                                    clue_ids=clue_ids)
                        + "</blockquote>")
             continue
         if "|" in s and i + 1 < total and _is_table_sep(lines[i + 1]):
@@ -8890,9 +8982,9 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
             while i < total and "|" in lines[i] and lines[i].strip() != "":
                 rows.append(_split_table_cells(lines[i]))
                 i += 1
-            head_html = "".join(f"<th>{_md_inline(cell)}</th>" for cell in header)
+            head_html = "".join(f"<th>{inline(cell)}</th>" for cell in header)
             body_html = "".join(
-                "<tr>" + "".join(f"<td>{_md_inline(cell)}</td>" for cell in row) + "</tr>"
+                "<tr>" + "".join(f"<td>{inline(cell)}</td>" for cell in row) + "</tr>"
                 for row in rows)
             out.append(f'<div class="table-wrap"><table><thead><tr>{head_html}</tr></thead>'
                        f"<tbody>{body_html}</tbody></table></div>")
@@ -8919,7 +9011,7 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
                     items[-1] += " " + lines[i].strip()
                     i += 1
             tag = "ol" if is_ordered else "ul"
-            out.append(f"<{tag}>" + "".join(f"<li>{_md_inline(item)}</li>" for item in items)
+            out.append(f"<{tag}>" + "".join(f"<li>{inline(item)}</li>" for item in items)
                        + f"</{tag}>")
             continue
         buf = [s]
@@ -8927,7 +9019,7 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
         while i < total and lines[i].strip() and not block_start(i):
             buf.append(lines[i].strip())
             i += 1
-        out.append("<p>" + "<br>".join(_md_inline(entry) for entry in buf) + "</p>")
+        out.append("<p>" + "<br>".join(inline(entry) for entry in buf) + "</p>")
     return "".join(out)
 
 
@@ -8974,19 +9066,178 @@ def _with_toc(html: str) -> str:
     return toc + marked
 
 
-def _freeform_html(title: str, md_text: str, mermaid_js: str = "") -> tuple:
+def _linkify_clue_refs(html_text: str, clue_ids) -> str:
+    """Linkify `#N` tokens already HTML-escaped; only ids present in clue_ids."""
+    if not clue_ids:
+        return html_text
+
+    def repl(match: "re.Match[str]") -> str:
+        cid = int(match.group(1))
+        if cid not in clue_ids:
+            return match.group(0)
+        return (f'<a class="clue-ref" href="#clue-{cid}" '
+                f'title="跳转到线索 #{cid} 的证据">#{cid}</a>')
+
+    return _CLUE_REF_TOKEN.sub(repl, html_text)
+
+
+def _grade_class(grade) -> str:
+    text = str(grade or "")
+    if "较高" in text or "中" in text:
+        return "mid"
+    if "高" in text:
+        return "high"
+    if "间接" in text or "低" in text:
+        return "low"
+    return ""
+
+
+def _clue_field_pairs(clue: dict) -> list:
+    """The 七何 / 定性 fields a clue actually carries, in fixed reading order."""
+    fields = (
+        ("何人 / 主体", "who"), ("何事 / 行为", "what"), ("何时", "when"),
+        ("何地", "where"), ("与谁", "with_whom"), ("如何 / 手法", "how"),
+        ("涉嫌罪名", "violation"),
+    )
+    pairs = []
+    for label, key in fields:
+        value = str(clue.get(key) or "").strip()
+        if value not in ("", "空"):
+            pairs.append((label, value))
+    return pairs
+
+
+def _evidence_index_html(clues: list) -> str:
+    """Append-only evidence cards for the clue ids the body actually cites.
+
+    Content-driven: only clues referenced by `#N` in the model's own text are
+    listed, in first-appearance order. Each card is anchored as `#clue-<id>`
+    so the body's `#<id>` tokens jump here and show the original evidence text
+    and locators — otherwise those ids would be meaningless decorations.
+    """
+    if not clues:
+        return ""
+    valid = [c for c in clues if str(c.get("id") or "").strip().isdigit()]
+    if not valid:
+        return ""
+    ids = {int(c["id"]) for c in valid}
+    parts = [
+        '<section class="clue-index" id="evidence-index">',
+        f'<h2>线索证据索引<span class="cnt">{len(valid)} 条 · 正文中的 #编号 可点击直达、'
+        '每条附线索库原始证据与回链定位</span></h2>',
+    ]
+    for clue in valid:
+        cid = int(clue["id"])
+        kind = str(clue.get("type") or "未分类").strip() or "未分类"
+        grade = str(clue.get("evidence_grade") or "").strip()
+        susp_raw = str(clue.get("suspicion") or "").strip()
+        susp = _SUSPICION_LABELS.get(susp_raw, "")
+        susp_cls = "high" if susp_raw == "direct" else "mid" if susp_raw == "suspicious" else "low"
+        status = str(clue.get("status") or "").strip()
+        parts.append(f'<article class="clue-card" id="clue-{cid}">')
+        parts.append('<div class="clue-head">')
+        parts.append(f'<span class="clue-id">#{cid}</span>')
+        parts.append(f'<span class="clue-tag">{_esc(kind)}</span>')
+        if grade:
+            parts.append(f'<span class="clue-tag {_grade_class(grade)}">{_esc(grade)}</span>')
+        if susp:
+            parts.append(f'<span class="clue-tag {susp_cls}">{_esc(susp)}</span>')
+        if clue.get("retired"):
+            parts.append('<span class="clue-tag retired">已作废</span>')
+        meta = " · ".join(x for x in (str(clue.get("direction") or "").strip(), status) if x)
+        if meta:
+            parts.append(f'<span class="clue-meta">{_esc(meta)}</span>')
+        parts.append('<a class="clue-back" href="#" onclick="history.back();return false;" '
+                     'title="返回刚才阅读的正文位置">↩ 返回引用处</a>')
+        parts.append("</div>")
+        evidence = str(clue.get("evidence") or clue.get("narrative") or "").strip()
+        if evidence:
+            body = _esc(evidence).replace("\n", "<br>")
+            parts.append('<div class="clue-evidence">'
+                         + _linkify_clue_refs(body, ids) + "</div>")
+        pairs = _clue_field_pairs(clue)
+        if pairs:
+            parts.append('<dl class="clue-fields">')
+            for label, value in pairs:
+                parts.append(f"<div><dt>{_esc(label)}</dt><dd>{_esc(value)}</dd></div>")
+            parts.append("</dl>")
+        reason = str(clue.get("reasoning") or "").strip()
+        if reason:
+            body = _linkify_clue_refs(_esc(reason).replace("\n", "<br>"), ids)
+            parts.append(f'<div class="clue-note"><b>研判理由</b>：{body}</div>')
+        refs = [str(r) for r in (clue.get("record_ids") or []) if str(r).strip()]
+        if refs:
+            shown = refs[:40]
+            parts.append(f'<details class="clue-refs"><summary>原文记录 {len(refs)} 条'
+                         "（点击展开可回溯）</summary><ul>")
+            for ref in shown:
+                parts.append(f'<li title="{_esc(ref)}">{_esc(_record_tail(ref))}</li>')
+            if len(refs) > len(shown):
+                parts.append(f"<li>… 另有 {len(refs) - len(shown)} 条</li>")
+            parts.append("</ul></details>")
+        parts.append("</article>")
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _evidence_index_markdown(clues: list) -> str:
+    """Markdown counterpart of the evidence index (appended after the body)."""
+    valid = [c for c in clues if str(c.get("id") or "").strip().isdigit()]
+    if not valid:
+        return ""
+    lines = ["", "", "---", "", "## 线索证据索引", "",
+             "> 正文中引用的 `#编号` 对应下列线索库原始记录（按首次出现顺序）。", ""]
+    for clue in valid:
+        cid = int(clue["id"])
+        kind = str(clue.get("type") or "未分类").strip() or "未分类"
+        tags = []
+        for label in (kind, str(clue.get("evidence_grade") or "").strip(),
+                      _SUSPICION_LABELS.get(str(clue.get("suspicion") or "").strip(), ""),
+                      str(clue.get("direction") or "").strip(),
+                      "已作废" if clue.get("retired") else ""):
+            if label:
+                tags.append(label)
+        lines.append(f"### #{cid} · {' · '.join(tags)}")
+        lines.append("")
+        evidence = str(clue.get("evidence") or clue.get("narrative") or "").strip()
+        if evidence:
+            lines.append(evidence)
+            lines.append("")
+        for label, value in _clue_field_pairs(clue):
+            lines.append(f"- **{label}**：{value}")
+        reason = str(clue.get("reasoning") or "").strip()
+        if reason:
+            lines.append(f"- **研判理由**：{reason}")
+        refs = [str(r) for r in (clue.get("record_ids") or []) if str(r).strip()]
+        if refs:
+            tails = "、".join(_record_tail(r) for r in refs[:6])
+            more = f" 等 {len(refs)} 条" if len(refs) > 6 else f"（共 {len(refs)} 条）"
+            lines.append(f"- **原文记录**：{tails}{more}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _freeform_html(title: str, md_text: str, mermaid_js: str = "",
+                   evidence_clues=None) -> tuple:
     """Wrap model-authored markdown in a self-contained, print-ready HTML file.
 
-    No fixed report skeleton (no cover/TOC/KPI/clue-library appendix): the
-    document is exactly the content the model wrote for the user's request,
-    only styled for reading and printing (plus an auto outline built from the
-    document's own headings when there are enough sections).
+    No fixed report skeleton (no cover/KPI/clue-library appendix): the
+    document is the content the model wrote for the user's request, only
+    styled for reading and printing. Two content-driven additions are made
+    automatically: an outline from the document's own headings (when there
+    are enough sections), and an evidence index for the clue ids (`#N`) the
+    body actually cites — each `#N` becomes a link to its evidence card.
     Returns (html, mermaid_warnings).
     """
+    clues = [c for c in (evidence_clues or []) if str(c.get("id") or "").strip().isdigit()]
+    clue_ids = {int(c["id"]) for c in clues}
     clean_md, warnings = _sanitize_mermaid_blocks(md_text)
     doc_title = (title or "").strip() or _md_title(clean_md) or "报告"
     has_mermaid = bool(mermaid_js) and bool(re.search(r"^```mermaid", clean_md, re.M | re.I))
-    body_html = _with_toc(_md_to_html(clean_md, mermaid=has_mermaid))
+    body_html = _md_to_html(clean_md, mermaid=has_mermaid, clue_ids=clue_ids or None)
+    if clues:
+        body_html += _evidence_index_html(clues)
+    body_html = _with_toc(body_html)
     parts = [
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
@@ -8998,12 +9249,59 @@ def _freeform_html(title: str, md_text: str, mermaid_js: str = "") -> tuple:
     if has_mermaid:
         parts.append(
             "<script>" + mermaid_js + "</script>"
-            "<script>mermaid.initialize({startOnLoad:true,theme:'neutral',"
-            "securityLevel:'strict',fontFamily:'inherit',"
-            "flowchart:{htmlLabels:false,useMaxWidth:false},"
-            "sequence:{useMaxWidth:false},class:{useMaxWidth:false},"
-            "state:{useMaxWidth:false},er:{useMaxWidth:false},"
-            "gantt:{useMaxWidth:false},pie:{useMaxWidth:false}});</script>")
+            "<script>(function(){"
+            "function enhance(){"
+            "var pres=document.querySelectorAll('pre.mermaid');"
+            "for(var i=0;i<pres.length;i++){"
+            "var pre=pres[i];"
+            "if(!pre.querySelector('svg')) continue;"
+            "if(pre.parentNode && pre.parentNode.className==='diagram-box') continue;"
+            "var box=document.createElement('div'); box.className='diagram-box';"
+            "pre.parentNode.insertBefore(box, pre);"
+            "var bar=document.createElement('div'); bar.className='diagram-bar';"
+            "bar.innerHTML='<span class=\"diagram-hint\">关系图 · 可缩放或横向滚动查看</span>'"
+            "+'<button type=\"button\" data-a=\"out\">－ 缩小</button>'"
+            "+'<span class=\"zoom-val\">100%</span>'"
+            "+'<button type=\"button\" data-a=\"in\">＋ 放大</button>'"
+            "+'<button type=\"button\" data-a=\"fit\">适应宽度</button>';"
+            "box.appendChild(bar); box.appendChild(pre);"
+            "var svg=pre.querySelector('svg');"
+            "var baseW=svg.getBoundingClientRect().width || 800;"
+            "var zoom=100; var val=bar.querySelector('.zoom-val');"
+            "function apply(){"
+            "svg.style.width=Math.round(baseW*zoom/100)+'px';"
+            "svg.style.height='auto'; svg.style.maxWidth='none';"
+            "val.textContent=zoom+'%';"
+            "}"
+            "bar.addEventListener('click', function(ev){"
+            "var btn=ev.target && ev.target.closest ? ev.target.closest('button[data-a]') : null;"
+            "if(!btn) return;"
+            "var act=btn.getAttribute('data-a');"
+            "if(act==='in') zoom=Math.min(400, zoom+25);"
+            "else if(act==='out') zoom=Math.max(25, zoom-25);"
+            "else if(act==='fit'){"
+            "var avail=Math.max(240, box.clientWidth-28);"
+            "zoom=baseW>avail ? Math.max(25, Math.round(avail/baseW*100)) : 100;"
+            "}"
+            "apply();"
+            "});"
+            "apply();"
+            "}"
+            "}"
+            "function boot(){"
+            "try{"
+            "mermaid.initialize({startOnLoad:false,theme:'neutral',securityLevel:'strict',"
+            "fontFamily:'inherit',flowchart:{htmlLabels:false,useMaxWidth:false},"
+            "sequence:{useMaxWidth:false},class:{useMaxWidth:false},state:{useMaxWidth:false},"
+            "er:{useMaxWidth:false},gantt:{useMaxWidth:false},pie:{useMaxWidth:false}});"
+            "var p=mermaid.run({querySelector:'pre.mermaid'});"
+            "if(p && p.then) p.then(enhance).catch(function(e){ console.warn('mermaid', e); enhance(); });"
+            "else enhance();"
+            "}catch(e){ console.warn('mermaid', e); }"
+            "}"
+            "if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', boot);"
+            "else boot();"
+            "})();</script>")
     for warning in warnings:
         parts.append(f"<!-- mermaid-warning: {_esc(warning)} -->")
     parts.append("</body></html>")
@@ -9121,16 +9419,35 @@ def _op_export_report(req: dict) -> dict:
         except OSError as exc:
             logger.warning("stale-rename failed for %s: %s", old, exc)
     body = ""
+    # 按需报告里的 #编号 引用：只取真实存在于线索库里的 id，按正文首次出现
+    # 顺序生成证据索引（HTML 可点击跳转 / Markdown 文末附录），让标识有落点。
+    evidence_clues: list = []
+    if custom_mode and fmt in ("html", "markdown"):
+        ref_ids = _referenced_clue_ids(content)
+        if ref_ids:
+            with _open(task_id) as store:
+                evidence_clues = store.get_clues_by_ids(ref_ids)
+            for c in evidence_clues:
+                try:
+                    cx = json.loads(c.get("extra") or "{}")
+                except Exception:
+                    cx = {}
+                if isinstance(cx, dict) and cx.get("retired"):
+                    c["retired"] = True
     if custom_mode:
         if fmt == "markdown":
             body = content.rstrip() + "\n"
+            if evidence_clues:
+                body += _evidence_index_markdown(evidence_clues)
             out_path = out_dir / f"{report_id}.md"
             out_path.write_text(body, encoding="utf-8")
         elif fmt == "html":
             # 交付版：内容由模型按需求撰写，这里只做通用 markdown → 自包含 HTML
             # 样式化（不套固定报告章节）；mermaid 运行时同样内联，离线可渲染。
+            # 正文引用的真实线索 id 追加证据索引卡片，#N 自动成为跳转链接。
             body, _warnings = _freeform_html(doc_title, content,
-                                             mermaid_js=_mermaid_runtime_js())
+                                             mermaid_js=_mermaid_runtime_js(),
+                                             evidence_clues=evidence_clues)
             out_path = out_dir / f"{report_id}.html"
             out_path.write_text(body, encoding="utf-8")
         else:
@@ -9197,7 +9514,7 @@ def _op_export_report(req: dict) -> dict:
         "format": fmt,
         "size_bytes": out_path.stat().st_size,
         "path": str(out_path),
-        "clue_count": len(clues),
+        "clue_count": len(evidence_clues) if custom_mode else len(clues),
         "chain_count": len(chains),
         # download=1 → 下载路由强制 Content-Disposition: attachment，模型/前端
         # 直接引用该链接即可把文件下载到本地（而不是只在服务器 reports 目录里找）。
@@ -9211,6 +9528,8 @@ def _op_export_report(req: dict) -> dict:
         result["mode"] = "custom"
         if doc_title:
             result["title"] = doc_title
+        if evidence_clues:
+            result["evidence_index"] = len(evidence_clues)
     if stale_marked:
         # 幂等命名回执（建议7）：模型/用户知道旧版去哪了，不用靠文件名猜。
         result["superseded_reports"] = stale_marked
