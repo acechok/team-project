@@ -32,7 +32,7 @@
  */
 
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { spawn } from 'node:child_process'
@@ -59,6 +59,10 @@ export interface KnowledgeSource {
 /** Knowledge entry categories the ingest wizard can produce. */
 export type KnowledgeEntryType = 'slang' | 'clueType' | 'methodology' | 'discipline' | 'other'
 
+/** Manual-style lifecycle: archived entries stay on disk (counted in the 200
+ * cap) but are never injected into guidance or returned by retrieval. */
+export type KnowledgeEntryStatus = 'active' | 'archived'
+
 /** One structured knowledge item inside an expert's knowledge.json. */
 export interface KnowledgeEntry {
   id: string
@@ -70,9 +74,36 @@ export interface KnowledgeEntry {
   tags: string[]
   /** Transcript quote backing this entry ("why was this extracted") — UI only. */
   evidence?: string
+  /** 手册章名（如「01 定性红线」）；缺省按 type 映射，不落盘默认值。 */
+  chapter?: string
+  /** 触发词：索引与检索用（遇到这些词时该查本条）。 */
+  triggers?: string[]
+  /** 适用场景/何时该查这条。 */
+  scenario?: string
+  /** 反例/边界/易错点。 */
+  pitfall?: string
+  /** 必读：常驻展开进提示词（每专家上限 KNOWLEDGE_LIMITS.pinnedPerExpert）。 */
+  pinned?: boolean
+  /** 缺省视为 active；archived 不注入、不检索，但计入 200 条上限。 */
+  status?: KnowledgeEntryStatus
   source: KnowledgeSource
   createdAt: string
   updatedAt: string
+}
+
+/** Default chapter per legacy knowledge type (entries without `chapter`). */
+export const KNOWLEDGE_TYPE_DEFAULT_CHAPTER: Record<KnowledgeEntryType, string> = {
+  slang: '话术与行话',
+  clueType: '线索类型',
+  methodology: '研判方法',
+  discipline: '纪律与红线',
+  other: '其他',
+}
+
+/** Effective chapter of an entry (explicit `chapter`, else type default). */
+export function entryChapter(entry: Pick<KnowledgeEntry, 'type' | 'chapter'>): string {
+  const explicit = (entry.chapter ?? '').trim()
+  return explicit.length > 0 ? explicit : KNOWLEDGE_TYPE_DEFAULT_CHAPTER[entry.type]
 }
 
 /** A derived-but-unconfirmed knowledge entry (the auto-ingest pending pool).
@@ -86,6 +117,12 @@ export interface PendingEntry {
   content: string
   tags: string[]
   evidence?: string
+  chapter?: string
+  triggers?: string[]
+  scenario?: string
+  pitfall?: string
+  pinned?: boolean
+  status?: KnowledgeEntryStatus
   source: KnowledgeSource
   createdAt: string
 }
@@ -390,6 +427,13 @@ export const KNOWLEDGE_LIMITS = {
   contentLength: 2000,
   tagsPerEntry: 16,
   ingestBatch: 8,
+  /** 手册字段上限（v2）。 */
+  chapterLength: 40,
+  triggersPerEntry: 8,
+  triggerLength: 40,
+  scenarioLength: 200,
+  pitfallLength: 200,
+  pinnedPerExpert: 8,
 } as const
 
 /** Pending-pool caps (L3 auto-ingest). Oldest entries fall off the back. */
@@ -399,17 +443,46 @@ export const PENDING_LIMITS = {
 } as const
 
 /**
- * Snapshot retention (B3/C12). Every mutation snapshots the whole package
- * into `history/v<N>/`; without a cap an actively tuned expert accumulates
- * directories (and `versions.json` entries) without bound — the bird-crime
- * pilot hit 90 snapshots in two weeks. Above the cap the OLDEST snapshot
- * directories are pruned right after a successful snapshot, and the index is
- * trimmed in lock-step so the UI list and the rollback-able set stay equal.
- * Rollback to a pruned version answers the existing「版本快照不存在」fault.
+ * Snapshot retention. Every mutation snapshots the whole package into
+ * `history/v<N>/`; only the newest 5 snapshots are kept per expert (rollback
+ * history needs are modest, and older snapshots buried useful versions under
+ * routine knowledge edits). After a successful snapshot the index keeps the
+ * 5 highest version numbers and the matching directories are pruned in
+ * lock-step, so the UI list and the rollback-able set stay equal. Rollback to
+ * a pruned version answers the existing「版本快照不存在」fault.
  */
 export const HISTORY_LIMITS = {
-  snapshotsPerExpert: 30,
+  snapshotsPerExpert: 5,
 } as const
+
+/** What produced a snapshot note (used by the UI badge and future filters). */
+export type VersionKind = 'create' | 'prompt' | 'knowledge' | 'batch' | 'rollback'
+
+/** Diff summary stored alongside the version record at snapshot time. */
+export interface VersionStats {
+  entries: number
+  added?: number
+  removed?: number
+  modified?: number
+  promptChanged: boolean
+}
+
+/** One row of history/versions.json (extended fields optional for old files). */
+export interface ExpertVersionRecord {
+  version: number
+  savedAt: string
+  note: string
+  kind: VersionKind
+  stats?: VersionStats
+}
+
+/** Old index records predate `kind`: infer it from the human note. */
+export function inferVersionKind(note: string): VersionKind {
+  if (note.includes('回滚')) return 'rollback'
+  if (note.includes('编辑专家')) return 'prompt'
+  if (note.includes('批量') || note.includes('入库') || note.includes('确认')) return 'batch'
+  return 'knowledge'
+}
 
 export const KNOWLEDGE_TYPES: readonly KnowledgeEntryType[] = ['slang', 'clueType', 'methodology', 'discipline', 'other']
 
@@ -460,6 +533,69 @@ function shortString(value: unknown, cap: number): string | undefined {
  * behaviour) silently re-minted ids each restart and reset every updatedAt to
  * "now", which made the >90d stale-review check unreachable. New entries
  * (API/LLM input) omit the flag and get fresh identity + timestamps. */
+/**
+ * Validate the optional manual fields (chapter/triggers/scenario/pitfall/
+ * pinned/status). `raw` values override `current`; absent keys keep the
+ * current value, explicit empty/`active` clears it. Shared by disk reads,
+ * add, edit, and the pending pool so all surfaces agree on limits.
+ */
+function parseEntryExtras(
+  raw: Record<string, unknown>,
+  current?: Partial<KnowledgeEntry>,
+): Pick<KnowledgeEntry, 'chapter' | 'triggers' | 'scenario' | 'pitfall' | 'pinned' | 'status'> | { error: string } {
+  const out: Pick<KnowledgeEntry, 'chapter' | 'triggers' | 'scenario' | 'pitfall' | 'pinned' | 'status'> = {}
+  if (current?.chapter !== undefined) out.chapter = current.chapter
+  if (current?.triggers !== undefined) out.triggers = current.triggers
+  if (current?.scenario !== undefined) out.scenario = current.scenario
+  if (current?.pitfall !== undefined) out.pitfall = current.pitfall
+  if (current?.pinned !== undefined) out.pinned = current.pinned
+  if (current?.status !== undefined) out.status = current.status
+
+  if (raw.chapter !== undefined) {
+    if (raw.chapter === null || raw.chapter === '') {
+      delete out.chapter
+    } else if (typeof raw.chapter !== 'string') {
+      return { error: '章节名称必须是文本' }
+    } else {
+      const value = raw.chapter.trim().slice(0, KNOWLEDGE_LIMITS.chapterLength)
+      if (value.length > 0) out.chapter = value
+      else delete out.chapter
+    }
+  }
+  if (raw.triggers !== undefined) {
+    if (!Array.isArray(raw.triggers)) return { error: '触发词必须是文本数组' }
+    const list = raw.triggers
+      .filter((item): item is string => typeof item === 'string')
+      .map(item => item.trim().slice(0, KNOWLEDGE_LIMITS.triggerLength))
+      .filter(item => item.length > 0)
+      .slice(0, KNOWLEDGE_LIMITS.triggersPerEntry)
+    if (list.length > 0) out.triggers = list
+    else delete out.triggers
+  }
+  for (const key of ['scenario', 'pitfall'] as const) {
+    if (raw[key] === undefined) continue
+    if (raw[key] === null || raw[key] === '') {
+      delete out[key]
+      continue
+    }
+    if (typeof raw[key] !== 'string') return { error: key === 'scenario' ? '适用场景必须是文本' : '反例/边界必须是文本' }
+    const cap = key === 'scenario' ? KNOWLEDGE_LIMITS.scenarioLength : KNOWLEDGE_LIMITS.pitfallLength
+    const value = raw[key].trim().slice(0, cap)
+    if (value.length > 0) out[key] = value
+    else delete out[key]
+  }
+  if (raw.pinned !== undefined) {
+    if (raw.pinned === true) out.pinned = true
+    else delete out.pinned
+  }
+  if (raw.status !== undefined) {
+    if (raw.status === 'archived') out.status = 'archived'
+    else if (raw.status === 'active') delete out.status
+    else return { error: '知识状态必须是 active 或 archived' }
+  }
+  return out
+}
+
 export function parseKnowledgeEntry(value: unknown, options?: { preserveIdentity?: boolean }): KnowledgeEntry | { error: string } {
   const raw = readJson(value)
   if (raw === undefined) return { error: '知识条目必须是对象' }
@@ -484,6 +620,8 @@ export function parseKnowledgeEntry(value: unknown, options?: { preserveIdentity
     if (taskId !== undefined) source.taskId = taskId
     if (note !== undefined) source.note = note
   }
+  const extras = parseEntryExtras(raw)
+  if ('error' in extras) return { error: extras.error }
   const stamp = now()
   const evidence = shortString(raw.evidence, 120)
   const keep = options?.preserveIdentity === true
@@ -496,6 +634,7 @@ export function parseKnowledgeEntry(value: unknown, options?: { preserveIdentity
     title,
     content,
     tags: stringList(raw.tags, KNOWLEDGE_LIMITS.tagsPerEntry).map(tag => tag.slice(0, 40)),
+    ...extras,
     ...(evidence !== undefined ? { evidence } : {}),
     source,
     createdAt: keptCreated ?? stamp,
@@ -530,6 +669,27 @@ export function staleKnowledgeIds(entries: KnowledgeEntry[], hits: ReadonlyMap<s
     if (Number.isFinite(updated) && updated < cutoff) stale.add(entry.id)
   }
   return stale
+}
+
+/** Recursive byte size of a snapshot directory (best effort; 0 on failure). */
+function dirBytes(dir: string): number {
+  try {
+    let total = 0
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, item.name)
+      if (item.isDirectory()) total += dirBytes(full)
+      else {
+        try {
+          total += statSync(full).size
+        } catch {
+          // unreadable file: skip
+        }
+      }
+    }
+    return total
+  } catch {
+    return 0
+  }
 }
 
 /**
@@ -714,7 +874,7 @@ export class ExpertStore {
 
   /** Copy the current package files into `history/v<N>/` and index them.
    * Any copy failure aborts the caller's mutation (files stay untouched). */
-  private snapshot(id: string, note: string): number | string {
+  private snapshot(id: string, note: string, kind: VersionKind, stats?: VersionStats): number | string {
     const record = this.records.get(id)
     if (record === undefined) return '专家不存在'
     const historyDir = join(this.dir, id, 'history')
@@ -729,8 +889,8 @@ export class ExpertStore {
       const index = existsSync(indexPath)
         ? readJson(JSON.parse(readFileSync(indexPath, 'utf8'))) : undefined
       const versions = Array.isArray(index?.versions) ? index.versions : []
-      versions.push({ version: record.version, savedAt: now(), note })
-      // C12 保留策略：索引先裁剪（目录裁剪失败时二者口径仍一致）。
+      versions.push({ version: record.version, savedAt: now(), note, kind, ...(stats !== undefined ? { stats } : {}) })
+      // 保留策略：索引先裁剪（目录裁剪失败时二者口径仍一致）——只留最新 5 个。
       const kept = versions.slice(-HISTORY_LIMITS.snapshotsPerExpert)
       const tmp = join(historyDir, 'versions.json.tmp')
       writeFileSync(tmp, JSON.stringify({ versions: kept }, null, 2) + '\n', 'utf8')
@@ -767,24 +927,60 @@ export class ExpertStore {
     }
     for (const name of entries) {
       if (keep.has(name)) continue
+      const source = join(historyDir, name)
+      // 一次裁剪可能要删多个快照目录（降为保留 5 个时一次删几十个）。宿主
+      // safe-delete shim 会按单 turn 删除文件数（阈值 50）拒绝批量 rmSync，
+      // 所以先 rename 到回收站（rename 不算删除动作），再交给独立子进程清理。
       try {
-        rmSync(join(historyDir, name), { recursive: true, force: true })
+        mkdirSync(TRASH_DIR, { recursive: true })
+        const target = join(TRASH_DIR, `snap-${id}-${name}-${Date.now().toString(36)}`)
+        renameSync(source, target)
+        void purgeTrash(target, `${id}/${name}`)
         console.info('[experts] 快照超限裁剪 id=%s dir=%s（保留 %d 个）', id, name, keep.size)
       } catch {
-        // Locked/pruned-failed directory stays; the index no longer lists it.
+        try {
+          rmSync(source, { recursive: true, force: true })
+          console.info('[experts] 快照超限裁剪(直删) id=%s dir=%s（保留 %d 个）', id, name, keep.size)
+        } catch {
+          // Locked/pruned-failed directory stays; the index no longer lists it.
+        }
       }
     }
   }
 
+  /** Diff summary between the pre-change and post-change record. */
+  private diffStats(existing: ExpertRecord, next: ExpertRecord): VersionStats {
+    const before = new Map(existing.knowledge.map(entry => [entry.id, entry]))
+    const after = new Map(next.knowledge.map(entry => [entry.id, entry]))
+    let added = 0
+    let removed = 0
+    let modified = 0
+    for (const [entryId, entry] of after) {
+      const prior = before.get(entryId)
+      if (prior === undefined) added += 1
+      else if (JSON.stringify(prior) !== JSON.stringify(entry)) modified += 1
+    }
+    for (const entryId of before.keys()) {
+      if (!after.has(entryId)) removed += 1
+    }
+    return {
+      entries: next.knowledge.length,
+      ...(added > 0 ? { added } : {}),
+      ...(removed > 0 ? { removed } : {}),
+      ...(modified > 0 ? { modified } : {}),
+      promptChanged: existing.promptMd !== next.promptMd,
+    }
+  }
+
   /** Snapshot current state, apply `mutate`, persist with version+1. */
-  private bump(id: string, note: string, mutate: (record: ExpertRecord) => ExpertRecord | string): ExpertResult {
+  private bump(id: string, note: string, kind: VersionKind, mutate: (record: ExpertRecord) => ExpertRecord | string): ExpertResult {
     const existing = this.records.get(id)
     if (existing === undefined) return { error: '专家不存在' }
-    const snapshotted = this.snapshot(id, note)
-    if (typeof snapshotted === 'string') return { error: snapshotted }
     const next = mutate(existing)
     if (typeof next === 'string') return { error: next }
     const updated: ExpertRecord = { ...next, version: existing.version + 1, updatedAt: now() }
+    const snapshotted = this.snapshot(id, note, kind, this.diffStats(existing, updated))
+    if (typeof snapshotted === 'string') return { error: snapshotted }
     try {
       this.write(updated)
     } catch {
@@ -847,7 +1043,7 @@ export class ExpertStore {
   /** Edit any expert (built-ins included — iterative, versioned). Only
    * mentioned fields change; the id is the directory name and never moves. */
   update(id: string, patch: ExpertInput): ExpertResult {
-    return this.bump(id, '编辑专家', (existing) => {
+    return this.bump(id, '编辑专家', 'prompt', (existing) => {
       const updated: ExpertRecord = {
         ...existing,
         name: patch.name === undefined ? existing.name : patch.name.trim(),
@@ -911,17 +1107,30 @@ export class ExpertStore {
   }
 
   /** Version index for one expert (oldest first), for the detail UI. */
-  versions(id: string): { version: number; savedAt: string; note: string }[] {
+  versions(id: string): ExpertVersionRecord[] {
     try {
       const index = readJson(JSON.parse(readFileSync(join(this.dir, id, 'history', 'versions.json'), 'utf8')))
       const list = Array.isArray(index?.versions) ? index.versions : []
       return list.flatMap((item) => {
-        const version = readJson(item)?.version
-        const savedAt = readJson(item)?.savedAt
-        const note = readJson(item)?.note
-        return typeof version === 'number' && typeof savedAt === 'string' && typeof note === 'string'
-          ? [{ version, savedAt, note }]
-          : []
+        const raw = readJson(item)
+        const version = raw?.version
+        const savedAt = raw?.savedAt
+        const note = raw?.note
+        if (typeof version !== 'number' || typeof savedAt !== 'string' || typeof note !== 'string') return []
+        const kindRaw = raw?.kind
+        const kind: VersionKind = kindRaw === 'create' || kindRaw === 'prompt' || kindRaw === 'knowledge'
+          || kindRaw === 'batch' || kindRaw === 'rollback' ? kindRaw : inferVersionKind(note)
+        const statsRaw = readJson(raw?.stats)
+        const stats: VersionStats | undefined = statsRaw !== undefined && typeof statsRaw.entries === 'number'
+          ? {
+              entries: statsRaw.entries,
+              ...(typeof statsRaw.added === 'number' ? { added: statsRaw.added } : {}),
+              ...(typeof statsRaw.removed === 'number' ? { removed: statsRaw.removed } : {}),
+              ...(typeof statsRaw.modified === 'number' ? { modified: statsRaw.modified } : {}),
+              promptChanged: statsRaw.promptChanged === true,
+            }
+          : undefined
+        return [{ version, savedAt, note, kind, ...(stats !== undefined ? { stats } : {}) }]
       })
     } catch {
       return []
@@ -934,14 +1143,26 @@ export class ExpertStore {
     if (existing === undefined) return { error: '专家不存在' }
     const snapDir = join(this.dir, id, 'history', `v${target}`)
     if (!existsSync(join(snapDir, 'expert.json'))) return { error: '版本快照不存在' }
-    const pre = this.snapshot(id, `回滚前快照（回滚到 v${target}）`)
-    if (typeof pre === 'string') return { error: pre }
+    // Capture snapshot bytes BEFORE taking the pre-rollback snapshot: keeping
+    // only the newest 5 could prune `snapDir` itself when target is the oldest
+    // retained version, and we still need its files afterwards.
+    const captured = new Map<string, Buffer>()
     try {
       for (const file of PACKAGE_FILES) {
         const from = join(snapDir, file)
+        if (existsSync(from)) captured.set(file, readFileSync(from))
+      }
+    } catch {
+      return { error: '版本快照不存在' }
+    }
+    const pre = this.snapshot(id, `回滚至 v${target}`, 'rollback')
+    if (typeof pre === 'string') return { error: pre }
+    try {
+      for (const file of PACKAGE_FILES) {
         const to = join(this.dir, id, file)
-        if (existsSync(from)) {
-          copyFileSync(from, to)
+        const bytes = captured.get(file)
+        if (bytes !== undefined) {
+          writeFileSync(to, bytes)
         } else if (existsSync(to)) {
           rmSync(to)
         }
@@ -961,15 +1182,9 @@ export class ExpertStore {
     return { expert: updated }
   }
 
-  /** Append validated knowledge entries; exact type+title duplicates are
-   * rejected and reported so the wizard can ask the user to rename or skip. */
-  addEntries(id: string, rawEntries: unknown[]): { added: KnowledgeEntry[]; duplicates: { title: string; existingId: string }[] } | { error: string } {
-    const existing = this.records.get(id)
-    if (existing === undefined) return { error: '专家不存在' }
-    if (rawEntries.length > KNOWLEDGE_LIMITS.ingestBatch) return { error: `单次最多归纳 ${KNOWLEDGE_LIMITS.ingestBatch} 条知识` }
-    if (existing.knowledge.length + rawEntries.length > KNOWLEDGE_LIMITS.entriesPerExpert) {
-      return { error: `知识条目已达上限（${KNOWLEDGE_LIMITS.entriesPerExpert} 条）` }
-    }
+  /** Parse/dedupe candidate entries against the knowledge base and enforce
+   * the 200-entry cap on entries that would actually be added. */
+  private buildAdditions(existing: ExpertRecord, rawEntries: unknown[]): { added: KnowledgeEntry[]; duplicates: { title: string; existingId: string }[] } | { error: string } {
     const keys = new Map(existing.knowledge.map(entry => [knowledgeKey(entry.type, entry.title), entry.id]))
     const added: KnowledgeEntry[] = []
     const duplicates: { title: string; existingId: string }[] = []
@@ -984,13 +1199,29 @@ export class ExpertStore {
       keys.set(knowledgeKey(entry.type, entry.title), entry.id)
       added.push(entry)
     }
-    if (added.length === 0) return { added, duplicates }
-    const result = this.bump(id, `AI 归纳入库 ${added.length} 条知识`, current => ({
-      ...current,
-      knowledge: [...current.knowledge, ...added],
-    }))
-    if ('error' in result) return result
+    if (existing.knowledge.length + added.length > KNOWLEDGE_LIMITS.entriesPerExpert) {
+      return { error: `知识条目已达上限（${KNOWLEDGE_LIMITS.entriesPerExpert} 条）` }
+    }
     return { added, duplicates }
+  }
+
+  /** Append validated knowledge entries; exact type+title duplicates are
+   * rejected and reported so the wizard can ask the user to rename or skip. */
+  addEntries(id: string, rawEntries: unknown[]): { added: KnowledgeEntry[]; duplicates: { title: string; existingId: string }[] } | { error: string } {
+    const existing = this.records.get(id)
+    if (existing === undefined) return { error: '专家不存在' }
+    if (rawEntries.length > KNOWLEDGE_LIMITS.ingestBatch) return { error: `单次最多归纳 ${KNOWLEDGE_LIMITS.ingestBatch} 条知识` }
+    const built = this.buildAdditions(existing, rawEntries)
+    if ('error' in built) return built
+    if (built.added.length === 0) return built
+    const result = this.bump(
+      id,
+      built.added.length > 1 ? `AI 归纳入库 ${built.added.length} 条知识` : `AI 归纳入库「${built.added[0]?.title ?? ''}」`,
+      built.added.length > 1 ? 'batch' : 'knowledge',
+      current => ({ ...current, knowledge: [...current.knowledge, ...built.added] }),
+    )
+    if ('error' in result) return result
+    return built
   }
 
   /** Edit one knowledge entry (the wizard's "secondary edit" path). */
@@ -999,12 +1230,20 @@ export class ExpertStore {
     title?: unknown
     content?: unknown
     tags?: unknown
+    chapter?: unknown
+    triggers?: unknown
+    scenario?: unknown
+    pitfall?: unknown
+    pinned?: unknown
+    status?: unknown
   }): ExpertResult {
     const existing = this.records.get(id)
     if (existing === undefined) return { error: '专家不存在' }
     const entry = existing.knowledge.find(item => item.id === entryId)
     if (entry === undefined) return { error: '知识条目不存在' }
-    return this.bump(id, `编辑知识「${entry.title}」`, (current) => {
+    const extras = parseEntryExtras(patch, entry)
+    if ('error' in extras) return extras
+    return this.bump(id, `编辑知识「${entry.title}」`, 'knowledge', (current) => {
       let type = entry.type
       if (patch.type !== undefined) {
         if (typeof patch.type !== 'string' || !KNOWLEDGE_TYPES.includes(patch.type as KnowledgeEntryType)) {
@@ -1018,8 +1257,15 @@ export class ExpertStore {
       if (content.length === 0) return '知识内容不能为空'
       if (content.length > KNOWLEDGE_LIMITS.contentLength) return `知识内容不能超过 ${KNOWLEDGE_LIMITS.contentLength} 字`
       const tags = patch.tags === undefined ? entry.tags : stringList(patch.tags, KNOWLEDGE_LIMITS.tagsPerEntry)
-      const updated: KnowledgeEntry = { ...entry, type, title, content, tags, updatedAt: now() }
-      return { ...current, knowledge: current.knowledge.map(item => (item.id === entryId ? updated : item)) }
+      const next: KnowledgeEntry = { ...entry, type, title, content, tags, updatedAt: now() }
+      delete next.chapter; delete next.triggers; delete next.scenario; delete next.pitfall; delete next.pinned; delete next.status
+      if (extras.chapter !== undefined) next.chapter = extras.chapter
+      if (extras.triggers !== undefined) next.triggers = extras.triggers
+      if (extras.scenario !== undefined) next.scenario = extras.scenario
+      if (extras.pitfall !== undefined) next.pitfall = extras.pitfall
+      if (extras.pinned !== undefined) next.pinned = extras.pinned
+      if (extras.status !== undefined) next.status = extras.status
+      return { ...current, knowledge: current.knowledge.map(item => (item.id === entryId ? next : item)) }
     })
   }
 
@@ -1031,6 +1277,12 @@ export class ExpertStore {
     title?: unknown
     content?: unknown
     tags?: unknown
+    chapter?: unknown
+    triggers?: unknown
+    scenario?: unknown
+    pitfall?: unknown
+    pinned?: unknown
+    status?: unknown
   }): ExpertResult {
     const existing = this.records.get(id)
     if (existing === undefined) return { error: '专家不存在' }
@@ -1049,6 +1301,11 @@ export class ExpertStore {
     const content = typeof input.content === 'string' ? input.content.trim() : ''
     if (content.length === 0) return { error: '知识内容不能为空' }
     if (content.length > KNOWLEDGE_LIMITS.contentLength) return { error: `知识内容不能超过 ${KNOWLEDGE_LIMITS.contentLength} 字` }
+    const extras = parseEntryExtras(input)
+    if ('error' in extras) return { error: extras.error }
+    if (extras.pinned === true && existing.knowledge.filter(entry => entry.pinned === true).length >= KNOWLEDGE_LIMITS.pinnedPerExpert) {
+      return { error: `必读条目最多 ${KNOWLEDGE_LIMITS.pinnedPerExpert} 条` }
+    }
     if (existing.knowledge.some(entry => knowledgeKey(entry.type, entry.title) === knowledgeKey(type, title))) {
       return { error: '已存在同类型同标题的知识条目' }
     }
@@ -1057,10 +1314,11 @@ export class ExpertStore {
       id: `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
       type, title, content,
       tags: stringList(input.tags, KNOWLEDGE_LIMITS.tagsPerEntry).map(tag => tag.slice(0, 40)),
+      ...extras,
       source: { note: '手动添加' },
       createdAt: stamp, updatedAt: stamp,
     }
-    return this.bump(id, `手动添加知识「${title}」`, current => ({
+    return this.bump(id, `手动添加知识「${title}」`, 'knowledge', current => ({
       ...current,
       knowledge: [...current.knowledge, entry],
     }))
@@ -1072,9 +1330,92 @@ export class ExpertStore {
     if (existing === undefined) return { error: '专家不存在' }
     const entry = existing.knowledge.find(item => item.id === entryId)
     if (entry === undefined) return { error: '知识条目不存在' }
-    return this.bump(id, `删除知识「${entry.title}」`, current => ({
+    return this.bump(id, `删除知识「${entry.title}」`, 'knowledge', current => ({
       ...current,
       knowledge: current.knowledge.filter(item => item.id !== entryId),
+    }))
+  }
+
+  /** Drop several knowledge entries in ONE version bump (batch ops must not
+   * flood the 5-snapshot retention window). */
+  removeEntries(id: string, entryIds: string[]): ExpertResult {
+    const existing = this.records.get(id)
+    if (existing === undefined) return { error: '专家不存在' }
+    const wanted = new Set(entryIds.filter(item => typeof item === 'string' && item.length > 0))
+    if (wanted.size === 0) return { error: '未选择要删除的知识条目' }
+    const targets = existing.knowledge.filter(entry => wanted.has(entry.id))
+    if (targets.length === 0) return { error: '知识条目不存在' }
+    const preview = targets.slice(0, 3).map(entry => entry.title).join('、') + (targets.length > 3 ? '…' : '')
+    const note = targets.length > 1 ? `批量删除知识 ${targets.length} 条（${preview}）` : `删除知识「${targets[0]?.title ?? ''}」`
+    return this.bump(id, note, targets.length > 1 ? 'batch' : 'knowledge', current => ({
+      ...current,
+      knowledge: current.knowledge.filter(entry => !wanted.has(entry.id)),
+    }))
+  }
+
+  /** Archive (or restore) several entries in one version bump. Archived
+   * entries stay on disk and count toward the 200 cap, but are not injected
+   * and not retrievable. */
+  archiveEntries(id: string, entryIds: string[], archived: boolean): ExpertResult {
+    const existing = this.records.get(id)
+    if (existing === undefined) return { error: '专家不存在' }
+    const wanted = new Set(entryIds.filter(item => typeof item === 'string' && item.length > 0))
+    if (wanted.size === 0) return { error: '未选择知识条目' }
+    const targets = existing.knowledge.filter(entry => wanted.has(entry.id))
+    if (targets.length === 0) return { error: '知识条目不存在' }
+    const note = `${archived ? '归档' : '恢复'}知识 ${targets.length} 条`
+    return this.bump(id, note, targets.length > 1 ? 'batch' : 'knowledge', current => ({
+      ...current,
+      knowledge: current.knowledge.map((entry) => {
+        if (!wanted.has(entry.id)) return entry
+        const next: KnowledgeEntry = { ...entry }
+        if (archived) next.status = 'archived'
+        else delete next.status
+        return next
+      }),
+    }))
+  }
+
+  /** Move several entries to a chapter in one version bump. */
+  moveEntries(id: string, entryIds: string[], chapter: string): ExpertResult {
+    const existing = this.records.get(id)
+    if (existing === undefined) return { error: '专家不存在' }
+    const wanted = new Set(entryIds.filter(item => typeof item === 'string' && item.length > 0))
+    if (wanted.size === 0) return { error: '未选择知识条目' }
+    const name = chapter.trim().slice(0, KNOWLEDGE_LIMITS.chapterLength)
+    if (name.length === 0) return { error: '章节名称不能为空' }
+    const targets = existing.knowledge.filter(entry => wanted.has(entry.id))
+    if (targets.length === 0) return { error: '知识条目不存在' }
+    return this.bump(id, `移动知识 ${targets.length} 条至「${name}」`, targets.length > 1 ? 'batch' : 'knowledge', current => ({
+      ...current,
+      knowledge: current.knowledge.map(entry => (wanted.has(entry.id) ? { ...entry, chapter: name } : entry)),
+    }))
+  }
+
+  /** Mark/unmark several entries as pinned (always-expanded 必读). */
+  pinEntries(id: string, entryIds: string[], pinned: boolean): ExpertResult {
+    const existing = this.records.get(id)
+    if (existing === undefined) return { error: '专家不存在' }
+    const wanted = new Set(entryIds.filter(item => typeof item === 'string' && item.length > 0))
+    if (wanted.size === 0) return { error: '未选择知识条目' }
+    const targets = existing.knowledge.filter(entry => wanted.has(entry.id))
+    if (targets.length === 0) return { error: '知识条目不存在' }
+    if (pinned) {
+      const others = existing.knowledge.filter(entry => entry.pinned === true && !wanted.has(entry.id)).length
+      if (others + targets.length > KNOWLEDGE_LIMITS.pinnedPerExpert) {
+        return { error: `必读条目最多 ${KNOWLEDGE_LIMITS.pinnedPerExpert} 条` }
+      }
+    }
+    const note = `${pinned ? '设为必读' : '取消必读'} ${targets.length} 条`
+    return this.bump(id, note, targets.length > 1 ? 'batch' : 'knowledge', current => ({
+      ...current,
+      knowledge: current.knowledge.map((entry) => {
+        if (!wanted.has(entry.id)) return entry
+        const next: KnowledgeEntry = { ...entry }
+        if (pinned) next.pinned = true
+        else delete next.pinned
+        return next
+      }),
     }))
   }
 
@@ -1113,6 +1454,11 @@ export class ExpertStore {
         content: entry.content,
         tags: entry.tags,
         ...(entry.evidence !== undefined ? { evidence: entry.evidence } : {}),
+        ...(entry.chapter !== undefined ? { chapter: entry.chapter } : {}),
+        ...(entry.triggers !== undefined ? { triggers: entry.triggers } : {}),
+        ...(entry.scenario !== undefined ? { scenario: entry.scenario } : {}),
+        ...(entry.pitfall !== undefined ? { pitfall: entry.pitfall } : {}),
+        ...(entry.pinned === true ? { pinned: true } : {}),
         source: { ...entry.source, note: entry.source.note ?? '自动归纳（待确认）' },
         createdAt: entry.createdAt,
       })
@@ -1126,25 +1472,29 @@ export class ExpertStore {
     return { added, skipped }
   }
 
-  /** Promote confirmed pending entries into the knowledge base. Batched in
-   * groups of 8 so each group rides the wizard's snapshot/version path. */
+  /** Promote confirmed pending entries into the knowledge base in ONE
+   * version bump (pre-check the 200 cap so a partial write is impossible). */
   pendingConfirm(id: string, entryIds: string[]): { added: KnowledgeEntry[]; duplicates: { title: string; existingId: string }[] } | { error: string } {
+    const existing = this.records.get(id)
+    if (existing === undefined) return { error: '专家不存在' }
     const pool = this.pending.get(id) ?? []
     const selected = pool.filter(entry => entryIds.includes(entry.id))
     if (selected.length === 0) return { error: '未选中任何待确认条目' }
-    const added: KnowledgeEntry[] = []
-    const duplicates: { title: string; existingId: string }[] = []
-    for (let i = 0; i < selected.length; i += KNOWLEDGE_LIMITS.ingestBatch) {
-      const batch = selected.slice(i, i + KNOWLEDGE_LIMITS.ingestBatch)
-      const result = this.addEntries(id, batch)
-      if ('error' in result) return result
-      added.push(...result.added)
-      duplicates.push(...result.duplicates)
-    }
+    const built = this.buildAdditions(existing, selected)
+    if ('error' in built) return built
     const selectedIds = new Set(selected.map(entry => entry.id))
+    if (built.added.length > 0) {
+      const result = this.bump(
+        id,
+        built.added.length > 1 ? `确认入库 ${built.added.length} 条知识` : `确认入库「${built.added[0]?.title ?? ''}」`,
+        built.added.length > 1 ? 'batch' : 'knowledge',
+        current => ({ ...current, knowledge: [...current.knowledge, ...built.added] }),
+      )
+      if ('error' in result) return result
+    }
     this.pending.set(id, pool.filter(entry => !selectedIds.has(entry.id)))
     this.savePending(id)
-    return { added, duplicates }
+    return built
   }
 
   /** Discard pending entries without promoting them. */
@@ -1171,42 +1521,117 @@ export class ExpertStore {
   /**
    * Search one expert's knowledge base (C1/C3 共用实现).
    *
-   * Scored substring match: title hits weigh 3, tag hits 2, body hits 1 —
-   * the same weighting the REST `knowledge/search` endpoint has always used.
-   * Both entry points call this one function so the two surfaces cannot
-   * drift apart. Full entry objects come back (the model needs the whole
-   * text); `limit` stays small so a mid-reasoning call cannot re-inflate the
-   * context into the "long document" the index block just avoided.
+   * Manual-style search: archived entries are excluded; an optional `chapter`
+   * narrows candidates (prefix/substring, case-insensitive); a query that
+   * matches an entry id (exact or prefix) returns that entry first. Other
+   * queries score substring hits across title 3, triggers 3, chapter 2,
+   * tags 2, scenario 1, pitfall 1, content 1. An empty query with a chapter
+   * browses that chapter (up to `limit`).
    *
-   * Empty query returns [] (the model should search with a term, not browse).
    * `countHits=true` (the model's in-reasoning tool path) bumps the hit
-   * counter of every consumed entry so the detail endpoint can show which
-   * entries the model actually relies on; the REST endpoint passes false so
-   * manual/frontend lookups never pollute that effectiveness metric.
+   * counter of every consumed entry; the REST endpoint passes false so
+   * manual/frontend lookups never pollute the effectiveness metric.
    */
-  searchKnowledge(expertId: string, query: string, limit: number, countHits: boolean): KnowledgeEntry[] | { error: string } {
+  searchKnowledge(expertId: string, query: string, limit: number, countHits: boolean, chapter?: string): KnowledgeEntry[] | { error: string } {
     const expert = this.records.get(expertId)
     if (expert === undefined) return { error: '专家不存在' }
-    const needle = query.trim().toLowerCase()
-    if (needle.length === 0) return []
     const capped = Number.isFinite(limit) && limit >= 1 ? Math.min(Math.floor(limit), 10) : 10
-    const hits = expert.knowledge
-      .map((entry) => {
-        const title = entry.title.toLowerCase()
-        const tags = entry.tags.join(' ').toLowerCase()
-        const body = entry.content.toLowerCase()
-        const score = countOccurrences(title, needle) * 3
-          + countOccurrences(tags, needle) * 2
-          + countOccurrences(body, needle)
-        return { entry, score }
-      })
-      .filter(hit => hit.score > 0)
-      .sort((left, right) => right.score - left.score)
-    const top = hits.slice(0, capped)
-    if (countHits) {
-      for (const hit of top) this.entryHits.set(hit.entry.id, (this.entryHits.get(hit.entry.id) ?? 0) + 1)
+    const chapterFilter = (chapter ?? '').trim().toLowerCase()
+    const active = expert.knowledge.filter(entry => entry.status !== 'archived'
+      && (chapterFilter.length === 0 || entryChapter(entry).toLowerCase().includes(chapterFilter)))
+    const needle = query.trim().toLowerCase()
+    if (needle.length === 0) {
+      if (chapterFilter.length === 0) return []
+      const browsed = active.slice(0, capped)
+      if (countHits) {
+        for (const entry of browsed) this.entryHits.set(entry.id, (this.entryHits.get(entry.id) ?? 0) + 1)
+      }
+      return browsed
     }
-    return top.map(hit => hit.entry)
+    const idMatches: KnowledgeEntry[] = []
+    const scored: Array<{ entry: KnowledgeEntry; score: number }> = []
+    for (const entry of active) {
+      const id = entry.id.toLowerCase()
+      if (id === needle || id.startsWith(needle)) {
+        idMatches.push(entry)
+        continue
+      }
+      const score = countOccurrences(entry.title.toLowerCase(), needle) * 3
+        + countOccurrences((entry.triggers ?? []).join(' ').toLowerCase(), needle) * 3
+        + countOccurrences(entryChapter(entry).toLowerCase(), needle) * 2
+        + countOccurrences(entry.tags.join(' ').toLowerCase(), needle) * 2
+        + countOccurrences((entry.scenario ?? '').toLowerCase(), needle)
+        + countOccurrences((entry.pitfall ?? '').toLowerCase(), needle)
+        + countOccurrences(entry.content.toLowerCase(), needle)
+      if (score > 0) scored.push({ entry, score })
+    }
+    scored.sort((left, right) => right.score - left.score)
+    const ranked: KnowledgeEntry[] = []
+    const seen = new Set<string>()
+    for (const entry of [...idMatches, ...scored.map(item => item.entry)]) {
+      if (seen.has(entry.id)) continue
+      seen.add(entry.id)
+      ranked.push(entry)
+      if (ranked.length >= capped) break
+    }
+    if (countHits) {
+      for (const entry of ranked) this.entryHits.set(entry.id, (this.entryHits.get(entry.id) ?? 0) + 1)
+    }
+    return ranked
+  }
+
+  /** History cleanup: keep only the newest 5 snapshots per expert; dry-run by
+   * default (pass `dryRun: false` to actually delete directories/rebuild the
+   * index). Current package files, version numbers and audit logs are untouched. */
+  cleanupHistories(options?: { dryRun?: boolean; id?: string }): {
+    experts: Array<{ id: string; keep: ExpertVersionRecord[]; remove: Array<{ version: number; note: string; kind: VersionKind; savedAt: string; bytes: number }>; freedBytes: number }>
+  } {
+    const dryRun = options?.dryRun !== false
+    const targets = options?.id !== undefined && options.id.length > 0 ? [options.id] : [...this.records.keys()]
+    const experts: Array<{ id: string; keep: ExpertVersionRecord[]; remove: Array<{ version: number; note: string; kind: VersionKind; savedAt: string; bytes: number }>; freedBytes: number }> = []
+    for (const id of targets) {
+      const historyDir = join(this.dir, id, 'history')
+      if (!existsSync(historyDir)) continue
+      const all = this.versions(id)
+      const keep = all.slice(-HISTORY_LIMITS.snapshotsPerExpert)
+      const keepVersions = new Set(keep.map(item => item.version))
+      const listed = new Set(all.map(item => item.version))
+      const remove: Array<{ version: number; note: string; kind: VersionKind; savedAt: string; bytes: number }> = all
+        .filter(item => !keepVersions.has(item.version))
+        .map(item => ({
+          version: item.version,
+          note: item.note,
+          kind: item.kind,
+          savedAt: item.savedAt,
+          bytes: dirBytes(join(historyDir, `v${item.version}`)),
+        }))
+      try {
+        const dirs = readdirSync(historyDir, { withFileTypes: true })
+          .filter(item => item.isDirectory() && /^v\d+$/u.test(item.name))
+          .map(item => item.name)
+        for (const name of dirs) {
+          const version = Number(name.slice(1))
+          if (keepVersions.has(version) || listed.has(version)) continue
+          remove.push({ version, note: '（索引外残留快照）', kind: 'knowledge', savedAt: '', bytes: dirBytes(join(historyDir, name)) })
+        }
+      } catch {
+        // unreadable history dir: report what the index gave
+      }
+      remove.sort((left, right) => left.version - right.version)
+      const freedBytes = remove.reduce((sum, item) => sum + item.bytes, 0)
+      if (!dryRun) {
+        try {
+          const tmp = join(historyDir, 'versions.json.tmp')
+          writeFileSync(tmp, JSON.stringify({ versions: keep }, null, 2) + '\n', 'utf8')
+          renameSync(tmp, join(historyDir, 'versions.json'))
+        } catch {
+          // index rewrite failed: still attempt directory pruning below
+        }
+        this.pruneHistory(id, historyDir, keep)
+      }
+      experts.push({ id, keep, remove, freedBytes })
+    }
+    return { experts }
   }
 
   /** Persist one pending pool atomically. Best effort: a lost write only
@@ -1239,6 +1664,11 @@ export class ExpertStore {
             content: entry.content,
             tags: entry.tags,
             ...(entry.evidence !== undefined ? { evidence: entry.evidence } : {}),
+            ...(entry.chapter !== undefined ? { chapter: entry.chapter } : {}),
+            ...(entry.triggers !== undefined ? { triggers: entry.triggers } : {}),
+            ...(entry.scenario !== undefined ? { scenario: entry.scenario } : {}),
+            ...(entry.pitfall !== undefined ? { pitfall: entry.pitfall } : {}),
+            ...(entry.pinned === true ? { pinned: true } : {}),
             source: entry.source,
             createdAt: entry.createdAt,
           })

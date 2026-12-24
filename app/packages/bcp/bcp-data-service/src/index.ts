@@ -2716,7 +2716,7 @@ export class BcpDataService extends Service {
    * @param query - keyword/phrase; empty queries return an empty page.
    * @param limit - optional hit cap, hard-capped at 10.
    */
-  expertKbSearch(sessionId: string, query: string, limit?: number):
+  expertKbSearch(sessionId: string, query: string, limit?: number, chapter?: string):
     { expert: string; version: number; total: number; entries: KnowledgeEntry[] } | { error: string } {
     const expertId = this.expertBindings.get(sessionId)
     if (expertId === undefined) {
@@ -2726,7 +2726,7 @@ export class BcpDataService extends Service {
     if (expert === undefined) {
       return { error: '绑定的专家已不存在（可能已被删除）' }
     }
-    const result = this.experts.searchKnowledge(expertId, query, limit ?? 10, true)
+    const result = this.experts.searchKnowledge(expertId, query, limit ?? 10, true, chapter)
     if ('error' in result) return result
     return { expert: expert.id, version: expert.version, total: result.length, entries: result }
   }

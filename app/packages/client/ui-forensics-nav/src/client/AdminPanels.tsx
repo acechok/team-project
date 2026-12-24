@@ -765,9 +765,37 @@ interface KnowledgeEntryView {
   title: string
   content: string
   tags: string[]
+  chapter?: string
+  triggers?: string[]
+  scenario?: string
+  pitfall?: string
+  pinned?: boolean
+  status?: 'active' | 'archived'
+  evidence?: string
   source?: { caseId?: string, sessionId?: string, taskId?: string, note?: string }
   createdAt: string
   updatedAt: string
+}
+
+/** Knowledge injection report returned with experts/detail (manual-mode fields). */
+interface InjectedReportView {
+  total: number
+  entries: number
+  chars: number
+  mode: 'full' | 'manual'
+  pinned: string[]
+  toc: string[]
+  tocOverflow: string[]
+  archived: string[]
+  clipped: string[]
+}
+
+interface VersionStatsView {
+  entries: number
+  added?: number
+  removed?: number
+  modified?: number
+  promptChanged?: boolean
 }
 
 interface ExpertRowView {
@@ -928,6 +956,28 @@ const KNOWLEDGE_TYPE_OPTIONS: ReadonlyArray<{ value: KnowledgeEntryView['type'],
 ]
 const knowledgeTypeLabel = (type: string): string =>
   KNOWLEDGE_TYPE_OPTIONS.find(option => option.value === type)?.zh ?? type
+
+const DEFAULT_CHAPTER: Record<string, string> = {
+  slang: '话术与行话', clueType: '线索类型', methodology: '研判方法', discipline: '纪律与红线', other: '其他',
+}
+const chapterOf = (entry: KnowledgeEntryView): string =>
+  (entry.chapter ?? '').trim() || DEFAULT_CHAPTER[entry.type] || '其他'
+const VERSION_KIND_LABEL: Record<string, string> = {
+  prompt: '提示词', knowledge: '知识', batch: '批量', rollback: '回滚', create: '创建',
+}
+const versionKindLabel = (version: ExpertVersionView): string =>
+  VERSION_KIND_LABEL[version.kind ?? ''] ?? '知识'
+const versionDiffText = (version: ExpertVersionView): string => {
+  const stats = version.stats
+  if (stats === undefined) return ''
+  const parts: string[] = []
+  if (stats.promptChanged) parts.push('提示词有改动')
+  if ((stats.added ?? 0) > 0) parts.push(`+${stats.added}`)
+  if ((stats.removed ?? 0) > 0) parts.push(`-${stats.removed}`)
+  if ((stats.modified ?? 0) > 0) parts.push(`改${stats.modified}`)
+  if (parts.length === 0) return ''
+  return `知识 ${stats.entries} 条（${parts.join(' / ')}）`
+}
 
 /**
  * 专家编辑抽屉。
@@ -1242,6 +1292,8 @@ interface ExpertVersionView {
   version: number
   savedAt: string
   note: string
+  kind?: string
+  stats?: VersionStatsView
 }
 
 /** 详情抽屉：基本信息 + prompt 预览 + 知识条目编辑 + 版本回滚 + 操作日志。 */
@@ -1261,6 +1313,8 @@ function ExpertDetailSheet(props: {
   // C13 复核提示：无命中且 >90 天未更新的条目 id 列表（服务端 staleKnowledgeIds 判定）。
   // 仅展示；旧服务端无此字段时为空 Set，卡片不显示徽标。
   const [reviewHints, setReviewHints] = useState<Set<string>>(new Set())
+  const [injected, setInjected] = useState<InjectedReportView | undefined>(undefined)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [tab, setTab] = useState<'prompt' | 'guidance'>('prompt')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -1278,6 +1332,25 @@ function ExpertDetailSheet(props: {
         .map(hit => [hit.entryId as string, hit.hits as number])))
       const reviewPayload = Array.isArray(payload.reviewHints) ? payload.reviewHints as unknown[] : []
       setReviewHints(new Set(reviewPayload.filter((id): id is string => typeof id === 'string')))
+      const injectedRaw = payload.injected
+      if (injectedRaw !== null && typeof injectedRaw === 'object' && !Array.isArray(injectedRaw)) {
+        const report = injectedRaw as Record<string, unknown>
+        const ids = (value: unknown): string[] => Array.isArray(value)
+          ? value.filter((item): item is string => typeof item === 'string') : []
+        setInjected({
+          total: typeof report.total === 'number' ? report.total : 0,
+          entries: typeof report.entries === 'number' ? report.entries : 0,
+          chars: typeof report.chars === 'number' ? report.chars : 0,
+          mode: report.mode === 'full' ? 'full' : 'manual',
+          pinned: ids(report.pinned),
+          toc: ids(report.toc),
+          tocOverflow: ids(report.tocOverflow ?? report.truncated),
+          archived: ids(report.archived),
+          clipped: ids(report.clipped),
+        })
+      } else {
+        setInjected(undefined)
+      }
       const audit = await callApi('/bcp/api/audit?action=expert.*&limit=200')
       const entries = (Array.isArray(audit.entries) ? audit.entries : []) as AuditEntry[]
       setLogs(entries.filter(entry => entry['expert'] === props.id))
@@ -1308,15 +1381,23 @@ function ExpertDetailSheet(props: {
       setBusy(false)
       setConfirm(undefined)
       setEditing(undefined)
+      setSelected(new Set())
     }
   }
 
   const saveEntry = (entry: KnowledgeEntryView): void => {
+    const extras = {
+      chapter: entry.chapter ?? '',
+      triggers: entry.triggers ?? [],
+      scenario: entry.scenario ?? '',
+      pitfall: entry.pitfall ?? '',
+      pinned: entry.pinned === true,
+    }
     void run(async () => {
       await post('/bcp/api/experts/knowledge', entry.id.length === 0
-        ? { op: 'add', id: props.id, type: entry.type, title: entry.title, content: entry.content, tags: entry.tags }
+        ? { op: 'add', id: props.id, type: entry.type, title: entry.title, content: entry.content, tags: entry.tags, ...extras }
         : { op: 'update', id: props.id, entryId: entry.id,
-            type: entry.type, title: entry.title, content: entry.content, tags: entry.tags })
+            type: entry.type, title: entry.title, content: entry.content, tags: entry.tags, ...extras })
     })
   }
   const removeEntry = (entry: KnowledgeEntryView): void => {
@@ -1326,6 +1407,71 @@ function ExpertDetailSheet(props: {
         await post('/bcp/api/experts/knowledge', { op: 'remove', id: props.id, entryId: entry.id })
       },
     })
+  }
+  const toggleSelected = (entryId: string): void => {
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(entryId)) next.delete(entryId)
+      else next.add(entryId)
+      return next
+    })
+  }
+  const batchKnowledge = (op: 'archive' | 'restore' | 'pin' | 'unpin' | 'remove'): void => {
+    const ids = [...selected]
+    if (ids.length === 0) return
+    const labels: Record<typeof op, string> = {
+      archive: '归档', restore: '恢复', pin: '设为必读', unpin: '取消必读', remove: '删除',
+    }
+    const runBatch = async (): Promise<void> => {
+      if (op === 'archive') await post('/bcp/api/experts/knowledge', { op: 'archive', id: props.id, entryIds: ids, archived: true })
+      else if (op === 'restore') await post('/bcp/api/experts/knowledge', { op: 'archive', id: props.id, entryIds: ids, archived: false })
+      else if (op === 'pin') await post('/bcp/api/experts/knowledge', { op: 'pin', id: props.id, entryIds: ids, pinned: true })
+      else if (op === 'unpin') await post('/bcp/api/experts/knowledge', { op: 'pin', id: props.id, entryIds: ids, pinned: false })
+      else await post('/bcp/api/experts/knowledge', { op: 'remove', id: props.id, entryIds: ids })
+    }
+    if (op === 'remove' || op === 'archive') {
+      setConfirm({ text: `确认${labels[op]}所选 ${ids.length} 条知识？`, run: runBatch })
+    } else {
+      void run(runBatch)
+    }
+  }
+  const moveSelected = (): void => {
+    const ids = [...selected]
+    if (ids.length === 0) return
+    const chapter = window.prompt('移动到哪个章节？（输入新章名或已有章名）', '')
+    if (chapter === null || chapter.trim().length === 0) return
+    void run(async () => {
+      await post('/bcp/api/experts/knowledge', { op: 'move', id: props.id, entryIds: ids, chapter: chapter.trim() })
+    })
+  }
+  const cleanupHistory = (): void => {
+    void (async () => {
+      try {
+        const preview = await post('/bcp/api/experts/history/cleanup', { id: props.id, dryRun: true })
+        const list = Array.isArray(preview.experts) ? preview.experts as Array<{
+          keep?: Array<{ version: number }>
+          remove?: Array<{ version: number }>
+          freedBytes?: number
+        }> : []
+        const item = list[0]
+        const removing = item?.remove ?? []
+        if (item === undefined || removing.length === 0) {
+          setError('历史版本已是最近 5 个，无需清理。')
+          return
+        }
+        const keepText = (item.keep ?? []).map(version => `v${version.version}`).join('、')
+        const removeText = removing.map(version => `v${version.version}`).join('、')
+        const kb = Math.max(1, Math.round(((item.freedBytes ?? 0) / 1024)))
+        setConfirm({
+          text: `历史版本只保留最近 5 个：保留 ${keepText}；将删除 ${removeText}（${removing.length} 个，约 ${kb} KB）。确认清理？`,
+          run: async () => {
+            await post('/bcp/api/experts/history/cleanup', { id: props.id, dryRun: false })
+          },
+        })
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : String(caught))
+      }
+    })()
   }
   const rollback = (version: number): void => {
     setConfirm({
@@ -1355,9 +1501,27 @@ function ExpertDetailSheet(props: {
 
   const groups = new Map<string, KnowledgeEntryView[]>()
   for (const entry of expert?.knowledge ?? []) {
-    const list = groups.get(entry.type) ?? []
+    const chapter = chapterOf(entry)
+    const list = groups.get(chapter) ?? []
     list.push(entry)
-    groups.set(entry.type, list)
+    groups.set(chapter, list)
+  }
+  const allEntries = expert?.knowledge ?? []
+  const activeCount = allEntries.filter(entry => entry.status !== 'archived').length
+  const pinnedCount = allEntries.filter(entry => entry.pinned === true).length
+  const archivedSet = new Set(injected?.archived ?? [])
+  const injectionBadge = (entry: KnowledgeEntryView): { text: string, color: string, bg: string } | undefined => {
+    if (entry.status === 'archived' || archivedSet.has(entry.id)) return { text: '已归档', color: '#6b7280', bg: 'rgba(107,114,128,.12)' }
+    if (injected === undefined) return undefined
+    if (injected.mode === 'full') {
+      return injected.clipped.includes(entry.id)
+        ? { text: '已截断', color: '#b45309', bg: 'rgba(217,119,6,.12)' }
+        : { text: '已注入', color: '#15803d', bg: 'rgba(22,163,74,.1)' }
+    }
+    if (injected.pinned.includes(entry.id)) return { text: '必读常驻', color: '#15803d', bg: 'rgba(22,163,74,.1)' }
+    if (injected.toc.includes(entry.id)) return { text: '目录可查', color: '#2563eb', bg: 'rgba(37,99,235,.1)' }
+    if (injected.tocOverflow.includes(entry.id)) return { text: '目录未列', color: '#b45309', bg: 'rgba(217,119,6,.12)' }
+    return undefined
   }
 
   /** Shared editor form for an existing entry (editing.id = entry id) and a
@@ -1374,9 +1538,25 @@ function ExpertDetailSheet(props: {
         <input style={{ ...inputStyle, flex: 1 }} value={entry.title} placeholder="标题，如：料子"
           onChange={e => setEditing({ ...entry, title: e.target.value })} />
       </div>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <input style={{ ...inputStyle, width: 190 }} value={entry.chapter ?? ''} list="expert-chapter-options"
+          placeholder="章节，如：01 定性红线" onChange={e => setEditing({ ...entry, chapter: e.target.value })} />
+        <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}
+          title={`必读条目常驻展开进提示词，每专家最多 8 条`}>
+          <input type="checkbox" checked={entry.pinned === true}
+            onChange={e => setEditing({ ...entry, pinned: e.target.checked })} /> 必读
+        </label>
+        <span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>章名留空按类型归入默认章</span>
+      </div>
       <textarea style={{ ...inputStyle, minHeight: 64, resize: 'vertical', lineHeight: 1.5 }}
         value={entry.content} placeholder="知识内容：含义、识别特征、如何用于研判"
         onChange={e => setEditing({ ...entry, content: e.target.value })} />
+      <ChipInput ariaLabel="触发词" value={entry.triggers ?? []} max={8} placeholder="触发词：出现这些词时该查本条（回车添加）"
+        onChange={triggers => setEditing({ ...entry, triggers })} />
+      <input style={inputStyle} value={entry.scenario ?? ''} placeholder="适用场景 / 何时该查这条（可选）"
+        onChange={e => setEditing({ ...entry, scenario: e.target.value })} />
+      <input style={inputStyle} value={entry.pitfall ?? ''} placeholder="反例 / 边界 / 易错点（可选）"
+        onChange={e => setEditing({ ...entry, pitfall: e.target.value })} />
       <ChipInput ariaLabel={t('ingestTagsLabel')} value={entry.tags}
         onChange={tags => setEditing({ ...entry, tags })} />
       <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
@@ -1482,90 +1662,162 @@ function ExpertDetailSheet(props: {
                 </section>
               )}
               <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <h3 style={{ margin: 0, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {t('expertKnowledge')}（{expert.knowledge.length} {t('expertKnowledgeCount')}）
+                <h3 style={{ margin: 0, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {t('expertKnowledge')}（{allEntries.length} / 200 {t('expertKnowledgeCount')}）
+                  {activeCount !== allEntries.length && (
+                    <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--fg-secondary,#6b7280)' }}>
+                      归档 {allEntries.length - activeCount} 条
+                    </span>
+                  )}
+                  {pinnedCount > 0 && (
+                    <span style={{ fontSize: 11, fontWeight: 400, color: '#15803d' }}>必读 {pinnedCount} 条</span>
+                  )}
                   <button type="button" style={ghostButton} disabled={busy}
                     onClick={() => setEditing(EMPTY_ENTRY)}>＋ 添加条目</button>
                 </h3>
+                <datalist id="expert-chapter-options">
+                  {[...new Set(allEntries.map(chapterOf))].map(chapter => <option key={chapter} value={chapter} />)}
+                </datalist>
+                {injected !== undefined && (
+                  <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+                    手册模式：{injected.mode === 'full'
+                      ? '小手册全量展开'
+                      : `必读 ${injected.pinned.length} 条常驻 + 目录 ${injected.toc.length} 条可查`}
+                    （{injected.entries} 条展开正文，约 {injected.chars} 字）
+                    {injected.tocOverflow.length > 0 ? `；${injected.tocOverflow.length} 条目录未列入` : ''}
+                  </div>
+                )}
+                {allEntries.length >= 160 && (
+                  <div style={{ fontSize: 11, color: '#b45309' }}>
+                    知识条目接近上限（200 条），建议归档或清理不再使用的条目。
+                  </div>
+                )}
                 {editing?.id.length === 0 && (
                   <div style={{ border: '1px solid #2563eb', borderRadius: 8, padding: 10,
                     display: 'flex', flexDirection: 'column', gap: 6 }}>
                     {entryForm(editing)}
                   </div>
                 )}
-                {expert.knowledge.length === 0 && editing?.id.length !== 0 && (
+                {selected.size > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12,
+                    padding: '6px 10px', borderRadius: 8, background: 'var(--bg-secondary,rgba(0,0,0,.04))' }}>
+                    <b>已选 {selected.size} 条</b>
+                    <button type="button" style={ghostButton} disabled={busy} onClick={() => batchKnowledge('pin')}>设为必读</button>
+                    <button type="button" style={ghostButton} disabled={busy} onClick={() => batchKnowledge('unpin')}>取消必读</button>
+                    <button type="button" style={ghostButton} disabled={busy} onClick={moveSelected}>移动章节</button>
+                    <button type="button" style={ghostButton} disabled={busy} onClick={() => batchKnowledge('archive')}>归档</button>
+                    <button type="button" style={ghostButton} disabled={busy} onClick={() => batchKnowledge('restore')}>恢复</button>
+                    <button type="button" style={ghostButton} disabled={busy} onClick={() => batchKnowledge('remove')}>删除</button>
+                    <button type="button" style={ghostButton} onClick={() => setSelected(new Set())}>取消选择</button>
+                  </div>
+                )}
+                {allEntries.length === 0 && editing?.id.length !== 0 && (
                   <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertKnowledgeEmpty')}</div>
                 )}
-                {[...groups.entries()].map(([type, entries]) => (
-                  <div key={type} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {[...groups.entries()].map(([chapter, entries]) => (
+                  <div key={chapter} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-secondary,#6b7280)' }}>
-                      {knowledgeTypeLabel(type)} · {entries.length}
+                      {chapter} · {entries.length}
                     </div>
-                    {entries.map(entry => (
-                      <div key={entry.id} style={{ border: '1px solid var(--border-default,rgba(0,0,0,.12))',
-                        borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        {editing?.id === entry.id ? (
-                          entryForm(editing)
-                        ) : (
-                          <>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                              <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999,
-                                background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{knowledgeTypeLabel(entry.type)}</span>
-                              <b style={{ fontSize: 13 }}>{entry.title}</b>
-                              {(kbHits.get(entry.id) ?? 0) > 0 && (
-                                <span title="模型经 bcp_expert_kb 检索实际命中该条目的次数（本次服务运行内累计）"
-                                  style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
-                                    borderRadius: 999, padding: '1px 8px' }}>命中 {kbHits.get(entry.id)}</span>
+                    {entries.map((entry) => {
+                      const badge = injectionBadge(entry)
+                      const archived = entry.status === 'archived'
+                      return (
+                        <div key={entry.id} style={{ border: '1px solid var(--border-default,rgba(0,0,0,.12))',
+                          borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 6,
+                          opacity: archived ? 0.62 : 1 }}>
+                          {editing?.id === entry.id ? (
+                            entryForm(editing)
+                          ) : (
+                            <>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <input type="checkbox" aria-label="选择条目" checked={selected.has(entry.id)}
+                                  onChange={() => toggleSelected(entry.id)} />
+                                <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999,
+                                  background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{knowledgeTypeLabel(entry.type)}</span>
+                                <b style={{ fontSize: 13 }}>{entry.title}</b>
+                                {entry.pinned === true && (
+                                  <span style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
+                                    borderRadius: 999, padding: '1px 8px' }}>必读</span>
+                                )}
+                                {badge !== undefined && (
+                                  <span style={{ fontSize: 11, color: badge.color, background: badge.bg,
+                                    borderRadius: 999, padding: '1px 8px' }}>{badge.text}</span>
+                                )}
+                                {(kbHits.get(entry.id) ?? 0) > 0 && (
+                                  <span title="模型经 bcp_expert_kb 检索实际命中该条目的次数（本次服务运行内累计）"
+                                    style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
+                                      borderRadius: 999, padding: '1px 8px' }}>命中 {kbHits.get(entry.id)}</span>
+                                )}
+                                {reviewHints.has(entry.id) && (
+                                  <span title="该条目超过 90 天未更新，且模型从未经 bcp_expert_kb 检索命中——可能已过时，建议人工复核（只提示，不做自动处理）"
+                                    style={{ fontSize: 11, color: '#b45309', background: 'rgba(217,119,6,.1)',
+                                      borderRadius: 999, padding: '1px 8px' }}>建议复核</span>
+                                )}
+                                {entry.tags.map(tag => (
+                                  <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
+                                ))}
+                                <span style={{ flex: 1 }} />
+                                <button type="button" style={ghostButton} disabled={busy}
+                                  onClick={() => setEditing(entry)}>{t('edit')}</button>
+                                <button type="button" style={ghostButton} disabled={busy}
+                                  onClick={() => removeEntry(entry)}>{t('delete')}</button>
+                              </div>
+                              <div style={{ fontSize: 12, lineHeight: 1.6 }}>{entry.content}</div>
+                              {((entry.triggers ?? []).length > 0 || entry.scenario !== undefined || entry.pitfall !== undefined) && (
+                                <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)', lineHeight: 1.6 }}>
+                                  {(entry.triggers ?? []).length > 0 ? `触发：${(entry.triggers ?? []).join('、')}` : ''}
+                                  {entry.scenario !== undefined && entry.scenario.length > 0 ? ` · 场景：${entry.scenario}` : ''}
+                                  {entry.pitfall !== undefined && entry.pitfall.length > 0 ? ` · 反例：${entry.pitfall}` : ''}
+                                </div>
                               )}
-                              {reviewHints.has(entry.id) && (
-                                <span title="该条目超过 90 天未更新，且模型从未经 bcp_expert_kb 检索命中——可能已过时，建议人工复核（只提示，不做自动处理）"
-                                  style={{ fontSize: 11, color: '#b45309', background: 'rgba(217,119,6,.1)',
-                                    borderRadius: 999, padding: '1px 8px' }}>建议复核</span>
-                              )}
-                              {entry.tags.map(tag => (
-                                <span key={tag} style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>#{tag}</span>
-                              ))}
-                              <span style={{ flex: 1 }} />
-                              <button type="button" style={ghostButton} disabled={busy}
-                                onClick={() => setEditing(entry)}>{t('edit')}</button>
-                              <button type="button" style={ghostButton} disabled={busy}
-                                onClick={() => removeEntry(entry)}>{t('delete')}</button>
-                            </div>
-                            <div style={{ fontSize: 12, lineHeight: 1.6 }}>{entry.content}</div>
-                            <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>
-                              {entry.source?.caseId !== undefined && entry.source.caseId.length > 0 ? `案件 ${entry.source.caseId} · ` : ''}
-                              {entry.source?.sessionId !== undefined && entry.source.sessionId.length > 0 ? `会话 ${entry.source.sessionId.slice(0, 8)} · ` : ''}
-                              {entry.source?.note !== undefined && entry.source.note.length > 0 ? `${entry.source.note} · ` : ''}
-                              {new Date(entry.updatedAt).toLocaleDateString('zh-CN', { hour12: false })}
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    ))}
+                              <div style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)' }}>
+                                {entry.id}
+                                {entry.source?.caseId !== undefined && entry.source.caseId.length > 0 ? ` · 案件 ${entry.source.caseId}` : ''}
+                                {entry.source?.sessionId !== undefined && entry.source.sessionId.length > 0 ? ` · 会话 ${entry.source.sessionId.slice(0, 8)}` : ''}
+                                {entry.source?.note !== undefined && entry.source.note.length > 0 ? ` · ${entry.source.note}` : ''}
+                                {' · '}{new Date(entry.updatedAt).toLocaleDateString('zh-CN', { hour12: false })}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )
+                    })}
                   </div>
                 ))}
               </section>
               <section style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <h3 style={{ margin: 0, fontSize: 14 }}>{t('expertRollback')}</h3>
+                <h3 style={{ margin: 0, fontSize: 14, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {t('expertRollback')}
+                  <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--fg-secondary,#6b7280)' }}>只保留最近 5 个版本</span>
+                  <span style={{ flex: 1 }} />
+                  <button type="button" style={ghostButton} disabled={busy}
+                    onClick={cleanupHistory}>清理历史</button>
+                </h3>
                 {expert !== undefined && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12,
+                    padding: '6px 10px', borderRadius: 8, background: 'var(--bg-secondary,rgba(0,0,0,.04))' }}>
                     <b>v{expert.version}</b>
                     <span style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
                       borderRadius: 999, padding: '1px 8px' }}>{t('expertActiveBadge')}</span>
+                    <span style={{ color: 'var(--fg-secondary,#6b7280)' }}>
+                      {t('expertKnowledge')} {allEntries.length} 条
+                    </span>
                   </div>
                 )}
                 {versions.length === 0
                   ? <div style={{ fontSize: 12, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertLogEmpty')}</div>
-                  : versions.map(item => (
-                    <div key={item.version} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                  : [...versions].reverse().slice(0, 5).map(item => (
+                    <div key={item.version} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
                       <b>v{item.version}</b>
-                      {expert !== undefined && item.version === expert.version && (
-                        <span style={{ fontSize: 11, color: '#15803d', background: 'rgba(22,163,74,.1)',
-                          borderRadius: 999, padding: '1px 8px' }}>{t('expertActiveBadge')}</span>
-                      )}
+                      <span style={{ fontSize: 11, padding: '1px 8px', borderRadius: 999,
+                        background: 'var(--bg-secondary,rgba(0,0,0,.06))' }}>{versionKindLabel(item)}</span>
                       <span style={{ color: 'var(--fg-secondary,#6b7280)' }}>{new Date(item.savedAt).toLocaleString('zh-CN', { hour12: false })}</span>
-                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.note}</span>
-                      {item.version !== expert.version && (
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.note}>{item.note}</span>
+                      {versionDiffText(item).length > 0 && (
+                        <span style={{ fontSize: 11, color: 'var(--fg-secondary,#6b7280)', whiteSpace: 'nowrap' }}>{versionDiffText(item)}</span>
+                      )}
+                      {item.version !== expert?.version && (
                         <button type="button" style={ghostButton} disabled={busy}
                           onClick={() => rollback(item.version)}>{t('expertRollbackTo')}</button>
                       )}

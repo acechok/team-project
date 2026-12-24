@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { EngineError } from './engine.ts'
 import { CaseError } from './cases.ts'
 import type { ExpertResult, ExpertStore } from './experts.ts'
-import { countOccurrences as expertsCountOccurrences, staleKnowledgeIds } from './experts.ts'
+import { countOccurrences as expertsCountOccurrences, entryChapter, staleKnowledgeIds } from './experts.ts'
 import { knowledgeInjectionReport, renderExpertGuidance } from './expert-guidance.ts'
 
 // ── 业务版本号（单一真源）──────────────────────────────────────────────────
@@ -3717,6 +3717,25 @@ async function handleExpertsApi(
     sendJson(res, 200, { versions: seats.experts.versions(id) })
     return
   }
+  // 历史清理：默认 dry-run（只返回保留/将删除清单），dryRun:false 才真正删
+  // 快照目录并重建索引。只保留每个专家最近 5 个版本，不动当前包与审计日志。
+  if (tail === 'history/cleanup' && req.method === 'POST') {
+    if (user.role !== 'admin') {
+      sendJson(res, 403, { error: { code: 'forbidden', message: '需要管理员权限' } })
+      return
+    }
+    const body = await readJsonObject(req, res)
+    if (body === null) return
+    const id = textField(body, 'id')
+    const dryRun = body['dryRun'] !== false
+    const result = seats.experts.cleanupHistories({ dryRun, ...(id.length > 0 ? { id } : {}) })
+    if (!dryRun) {
+      const removed = result.experts.reduce((sum, item) => sum + item.remove.length, 0)
+      audit('expert.history.cleanup', user, { expert: id.length > 0 ? id : 'all', removed })
+    }
+    sendJson(res, 200, { dryRun, ...result })
+    return
+  }
   // B：知识库「按需取原文」。系统提示词只装得下约 20 条（300 字/条、6000 字/段），
   // 超出预算的条目现在以「id｜标题｜标签」索引进提示词，模型据此判断哪条值得
   // 回查，再打这个接口拿全文。只做子串匹配（一个专家的条目上限 200 条，全表扫
@@ -3737,38 +3756,55 @@ async function handleExpertsApi(
       return
     }
     const query = (params.get('q') ?? '').trim()
+    const chapter = (params.get('chapter') ?? '').trim()
     const rawLimit = Number(params.get('limit') ?? '')
     // 至多 10 条全文：这个接口是给模型在推理中途调用的，回 200 条全文等于把
     // 整个知识库一次性塞回上下文，反而把它重新变成「长文」。
     const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(Math.floor(rawLimit), 10) : 10
     const needle = query.toLowerCase()
-    const entries = expert.knowledge ?? []
-    const matched = needle.length === 0 ? [] : entries
-      .map((entry) => {
-        const title = entry.title.toLowerCase()
-        const content = entry.content.toLowerCase()
-        const tags = entry.tags.join(' ').toLowerCase()
-        const titleHits = countOccurrences(title, needle)
-        const tagHits = countOccurrences(tags, needle)
-        const bodyHits = countOccurrences(content, needle)
-        return { entry, score: titleHits * 3 + tagHits * 2 + bodyHits }
-      })
-      .filter(hit => hit.score > 0)
-      .sort((left, right) => right.score - left.score)
-      .map(hit => ({
-        id: hit.entry.id,
-        type: hit.entry.type,
-        title: hit.entry.title,
-        content: hit.entry.content,
-        tags: hit.entry.tags,
-        score: hit.score,
-      }))
+    const chapterNeedle = chapter.toLowerCase()
+    const entries = (expert.knowledge ?? []).filter(entry => entry.status !== 'archived'
+      && (chapterNeedle.length === 0 || entryChapter(entry).toLowerCase().includes(chapterNeedle)))
+    const matched = needle.length === 0
+      ? entries.map(entry => ({ entry, score: 0 }))
+      : entries
+        .map((entry) => {
+          const title = entry.title.toLowerCase()
+          const content = entry.content.toLowerCase()
+          const tags = entry.tags.join(' ').toLowerCase()
+          const triggers = (entry.triggers ?? []).join(' ').toLowerCase()
+          const titleHits = countOccurrences(title, needle)
+          const triggerHits = countOccurrences(triggers, needle)
+          const chapterHits = countOccurrences(entryChapter(entry).toLowerCase(), needle)
+          const tagHits = countOccurrences(tags, needle)
+          const scenarioHits = countOccurrences((entry.scenario ?? '').toLowerCase(), needle)
+          const pitfallHits = countOccurrences((entry.pitfall ?? '').toLowerCase(), needle)
+          const bodyHits = countOccurrences(content, needle)
+          return { entry, score: titleHits * 3 + triggerHits * 3 + chapterHits * 2 + tagHits * 2 + scenarioHits + pitfallHits + bodyHits }
+        })
+        .filter(hit => hit.score > 0)
+        .sort((left, right) => right.score - left.score)
+    const mapped = matched.slice(0, limit).map(hit => ({
+      id: hit.entry.id,
+      type: hit.entry.type,
+      title: hit.entry.title,
+      content: hit.entry.content,
+      tags: hit.entry.tags,
+      chapter: entryChapter(hit.entry),
+      ...(hit.entry.triggers !== undefined ? { triggers: hit.entry.triggers } : {}),
+      ...(hit.entry.scenario !== undefined ? { scenario: hit.entry.scenario } : {}),
+      ...(hit.entry.pitfall !== undefined ? { pitfall: hit.entry.pitfall } : {}),
+      ...(hit.entry.pinned === true ? { pinned: true } : {}),
+      ...(hit.entry.status !== undefined ? { status: hit.entry.status } : {}),
+      score: hit.score,
+    }))
     sendJson(res, 200, {
       expert: expert.id,
       query,
+      ...(chapter.length > 0 ? { chapter } : {}),
       limit,
       total: matched.length,
-      entries: matched.slice(0, limit),
+      entries: mapped,
     })
     return
   }
@@ -4002,27 +4038,38 @@ async function handleExpertsApi(
     const op = textField(body, 'op')
     const id = textField(body, 'id')
     const entryId = textField(body, 'entryId')
-    if (id.length === 0 || (op !== 'add' && entryId.length === 0)) {
-      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id 与 entryId' } })
+    const entryIds = Array.isArray(body['entryIds'])
+      ? body['entryIds'].filter((item): item is string => typeof item === 'string')
+      : (entryId.length > 0 ? [entryId] : [])
+    if (id.length === 0 || (op !== 'add' && entryIds.length === 0)) {
+      sendJson(res, 400, { error: { code: 'invalid_request', message: '需提供 id 与 entryId/entryIds' } })
       return
+    }
+    const entryFields = {
+      ...('type' in body ? { type: body['type'] } : {}),
+      ...('title' in body ? { title: body['title'] } : {}),
+      ...('content' in body ? { content: body['content'] } : {}),
+      ...('tags' in body ? { tags: Array.isArray(body['tags']) ? body['tags'] : [] } : {}),
+      ...('chapter' in body ? { chapter: body['chapter'] } : {}),
+      ...('triggers' in body ? { triggers: body['triggers'] } : {}),
+      ...('scenario' in body ? { scenario: body['scenario'] } : {}),
+      ...('pitfall' in body ? { pitfall: body['pitfall'] } : {}),
+      ...('pinned' in body ? { pinned: body['pinned'] } : {}),
+      ...('status' in body ? { status: body['status'] } : {}),
     }
     let result: ExpertResult
     if (op === 'remove') {
-      result = seats.experts.removeEntry(id, entryId)
+      result = seats.experts.removeEntries(id, entryIds)
+    } else if (op === 'archive' || op === 'restore') {
+      result = seats.experts.archiveEntries(id, entryIds, op === 'archive' ? body['archived'] !== false : false)
+    } else if (op === 'move') {
+      result = seats.experts.moveEntries(id, entryIds, textField(body, 'chapter'))
+    } else if (op === 'pin') {
+      result = seats.experts.pinEntries(id, entryIds, body['pinned'] !== false)
     } else if (op === 'update') {
-      result = seats.experts.updateEntry(id, entryId, {
-        ...('type' in body ? { type: body['type'] } : {}),
-        ...('title' in body ? { title: body['title'] } : {}),
-        ...('content' in body ? { content: body['content'] } : {}),
-        ...('tags' in body ? { tags: Array.isArray(body['tags']) ? body['tags'] : [] } : {}),
-      })
+      result = seats.experts.updateEntry(id, entryId.length > 0 ? entryId : (entryIds[0] ?? ''), entryFields)
     } else if (op === 'add') {
-      result = seats.experts.addEntry(id, {
-        ...('type' in body ? { type: body['type'] } : {}),
-        ...('title' in body ? { title: body['title'] } : {}),
-        ...('content' in body ? { content: body['content'] } : {}),
-        ...('tags' in body ? { tags: Array.isArray(body['tags']) ? body['tags'] : [] } : {}),
-      })
+      result = seats.experts.addEntry(id, entryFields)
     } else {
       sendJson(res, 404, { error: { code: 'invalid_request', message: `unknown knowledge op ${op}` } })
       return
@@ -4031,7 +4078,7 @@ async function handleExpertsApi(
       sendJson(res, 400, { error: { code: 'invalid_request', message: result.error } })
       return
     }
-    audit('expert.knowledge', user, { expert: id, entry: entryId, op })
+    audit('expert.knowledge', user, { expert: id, entry: entryId.length > 0 ? entryId : entryIds.length, op })
     sendJson(res, 200, { expert: result.expert })
     return
   }

@@ -187,11 +187,13 @@ const KB_SEARCH_DESCRIPTION =
   + 'must never be cited as a record; use it to understand what you observe in the evidence.'
 
 const EXPERT_KB_DESCRIPTION =
-  'Search the knowledge base of the expert CURRENTLY BOUND to this session (涉鸟/诈骗等专项研判经验, distilled '
-  + 'from past case reviews). The system prompt carries only the first ~20 entries in full plus an index of the '
-  + 'rest (id｜title｜tags) - use this tool to retrieve the FULL text of any indexed entry by its id or any '
-  + 'keyword. Returns complete entry bodies. Reference material only, never case evidence. Unbound sessions '
-  + 'return a hint to bind an expert first.'
+  'Look up the reference manual of the expert CURRENTLY BOUND to this session (涉鸟/诈骗等专项研判经验, distilled '
+  + 'from past case reviews). The system prompt carries the manual directory (chapter → entries: id｜title｜triggers) '
+  + 'plus a small always-on 必读 excerpt - use this tool BEFORE making classification/typology judgments to fetch '
+  + 'the FULL text of the entries you need by chapter, trigger keyword, or entry id. Pass chapter to browse or '
+  + 'restrict to one chapter (e.g. 定性红线); omit it to search every chapter. Returns complete entry bodies '
+  + '(with chapter/triggers/scenario/pitfall). Cite entries as 手册：条目 id 标题. Reference material only, never '
+  + 'case evidence. Unbound sessions return a hint to bind an expert first.'
 
 const MONEY_FLOW_DESCRIPTION =
   'Extract EVERY money transfer deterministically (engine SQL over the transfer JSON, dedup by transfer id) - '
@@ -1129,7 +1131,11 @@ function registerBcpTools(ctx: Context): void {
       query: {
         type: 'string',
         required: true,
-        description: 'Keyword, entry id from the knowledge index (e.g. k1a2b3c4…), or short phrase to look up.',
+        description: 'Keyword, trigger word, entry id from the manual directory (e.g. k1a2b3c4…), or short phrase. Empty string browses the given chapter.',
+      },
+      chapter: {
+        type: 'string',
+        description: 'Optional chapter name (or substring, e.g. 定性红线) to browse or restrict the lookup to one chapter.',
       },
       limit: {
         type: 'number',
@@ -1146,11 +1152,12 @@ function registerBcpTools(ctx: Context): void {
         return { code: 'invalid_request', message: '无法定位当前分析会话。' }
       }
       const query = typeof args.query === 'string' ? args.query : ''
-      if (query.trim().length === 0) {
-        return { code: 'invalid_request', message: 'query 必须是非空关键词或索引条目 id。' }
+      const chapter = typeof args.chapter === 'string' ? args.chapter.trim() : ''
+      if (query.trim().length === 0 && chapter.length === 0) {
+        return { code: 'invalid_request', message: 'query 与 chapter 不能同时为空：提供关键词/条目 id，或提供章名浏览该章。' }
       }
       try {
-        const result = ctx.bcp.expertKbSearch(sessionId, query, args.limit)
+        const result = ctx.bcp.expertKbSearch(sessionId, query, args.limit, chapter.length > 0 ? chapter : undefined)
         if ('error' in result) {
           return { code: 'invalid_request', message: result.error }
         }
