@@ -49,6 +49,7 @@ import asyncio
 import contextlib
 import hashlib
 from html import escape as _html_escape
+from html.parser import HTMLParser
 import json
 import logging
 import os
@@ -8795,6 +8796,31 @@ a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(30,78,14
 .diagram-bar button:hover{border-color:var(--accent);color:var(--accent)}
 .diagram-bar .zoom-val{min-width:44px;text-align:center;font-variant-numeric:tabular-nums}
 .diagram-box pre.mermaid{margin:0;border:none;border-radius:0;max-height:none}
+/* 结构化强调块（callout / 画像卡 / 彩色标签 / 摘录出处 / 手绘分层关系图） */
+.callout{margin:14px 0;padding:12px 16px;border-radius:7px;font-size:14.5px;line-height:1.8;
+  border:1px solid transparent;break-inside:avoid;page-break-inside:avoid}
+.callout p{margin:3px 0}
+.callout-warn{background:#fff8e1;border-color:#f2c94c;color:#5c4406}
+.callout-key{background:var(--accent-soft);border-color:rgba(30,78,140,.25);color:#0f2a4a}
+.callout-note{background:#f1f5f9;border-color:#cbd5e1;color:#334155}
+.callout-tip{background:#ecfdf3;border-color:#9bd8b4;color:#14532d}
+.tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;line-height:1.65;
+  color:#fff;margin:0 2px;vertical-align:1px;font-weight:500;white-space:nowrap}
+.t-red{background:#c0392b}.t-org{background:#e67e22}.t-blue{background:#2980b9}.t-green{background:#27ae60}
+.t-gray{background:#7f8c8d}.t-purple{background:#8e44ad}.t-gold{background:#b7950b}
+.profile,.meta-card,.panel{margin:14px 0;padding:12px 16px;border-radius:8px;font-size:13.8px;
+  line-height:1.95;break-inside:avoid;page-break-inside:avoid}
+.profile{background:#f4f7fb;border:1px solid #dbe4ee}
+.meta-card{background:#eef2f7;border:1px solid #dbe4ee}
+.panel{background:var(--soft);border:1px solid var(--line)}
+.profile p,.meta-card p,.panel p{margin:2px 0}
+blockquote.quote{background:var(--accent-soft);border-left:4px solid var(--accent);color:#1f2937}
+blockquote.quote p{margin:4px 0}
+.quote-meta{margin-top:6px;color:var(--ink3);font-size:12.3px;line-height:1.7}
+.svg-figure{margin:14px 0;padding:10px;border:1px solid var(--line);border-radius:8px;
+  background:#fff;overflow-x:auto;break-inside:avoid;page-break-inside:avoid}
+.svg-figure svg{display:block;width:100%;height:auto;margin:0 auto}
+.svg-figure text{font-family:"Microsoft YaHei","PingFang SC",sans-serif}
 @media (max-width:760px){.doc{margin:0;border-radius:0;padding:26px 20px 34px}.toc ol{columns:1}}
 @page{margin:14mm 12mm}
 @media print{body{background:#fff;font-size:11pt}
@@ -8808,6 +8834,8 @@ a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(30,78,14
   th,td{border-color:#cbd5e1;min-width:0}
   pre.mermaid{overflow:visible;break-inside:avoid}
   .clue-card{break-inside:avoid;page-break-inside:avoid}
+  .callout,.profile,.meta-card,.panel,.svg-figure{break-inside:avoid;page-break-inside:avoid}
+  .svg-figure{overflow:visible}
   .diagram-bar{display:none}
   pre{overflow:visible;white-space:pre-wrap;word-break:break-all}
   a{color:inherit;border:none}}
@@ -8817,6 +8845,20 @@ _MD_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$")
 _MD_INLINE = re.compile(r"`([^`\n]+)`|\[([^\]\n]+)\]\(([^)\s]+)\)")
 _MD_BOLD = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__")
 _MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+# 行内彩色标签 {{red:核心中介}} —— 角色/结论强调（对应参考报告的 .tag）
+_MD_TAG = re.compile(r"\{\{\s*(red|org|orange|blue|green|gray|purple|gold)\s*[:：]\s*([^{}\n]+?)\s*\}\}")
+_TAG_CLASS = {"red": "t-red", "org": "t-org", "orange": "t-org", "blue": "t-blue",
+              "green": "t-green", "gray": "t-gray", "purple": "t-purple", "gold": "t-gold"}
+# ::: 块 → 样式容器；> [!TYPE] → callout 强调框
+_CONTAINER_CLASS = {
+    "profile": "profile", "meta": "meta-card", "panel": "panel",
+    "warn": "callout callout-warn", "key": "callout callout-key",
+    "note": "callout callout-note", "tip": "callout callout-tip",
+}
+_CALLOUT_KIND = {
+    "WARN": "warn", "CAUTION": "warn", "IMPORTANT": "warn",
+    "KEY": "key", "SUMMARY": "key", "NOTE": "note", "TIP": "tip",
+}
 # 线索编号引用：#14 / 线索 #14 / (#1 #6 #16)。排除 &#123; 实体、路径片段与
 # 带前导零的数据编号（如 #06864）；是否真的成链接还要看 id 是否在证据索引里。
 _CLUE_REF_TOKEN = re.compile(r"(?<![0-9A-Za-z_&/])#([1-9]\d{0,5})(?![0-9A-Za-z])")
@@ -8861,7 +8903,12 @@ def _md_inline(text: str, clue_ids=None) -> str:
         # 本地路径/未知协议不做超链接，保留可读文本
         return put(_esc(label))
 
-    masked = _MD_INLINE.sub(repl, text)
+    def tag_repl(match: "re.Match[str]") -> str:
+        cls = _TAG_CLASS.get(match.group(1).lower(), "t-gray")
+        return put(f'<span class="tag {cls}">{_esc(match.group(2))}</span>')
+
+    masked = _MD_TAG.sub(tag_repl, text)
+    masked = _MD_INLINE.sub(repl, masked)
     out = _esc(masked)
     out = _MD_BOLD.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", out)
     out = _MD_ITALIC.sub(r"<em>\1</em>", out)
@@ -8890,6 +8937,142 @@ def _referenced_clue_ids(text: str) -> list:
     return ordered
 
 
+# 手绘分层关系图（```svg 围栏）：白名单清洗后内联，脚本/样式/外链一律剔除
+_SVG_TAGS = {
+    "svg", "g", "defs", "marker", "path", "rect", "line", "polyline", "polygon",
+    "circle", "ellipse", "text", "tspan", "title", "desc", "pattern", "lineargradient",
+    "radialgradient", "stop", "clippath", "symbol", "use",
+}
+_SVG_EMPTY = {"path", "rect", "line", "circle", "ellipse", "polygon", "polyline", "stop", "use"}
+_SVG_DROP_WITH_CONTENT = {"script", "style", "foreignobject", "iframe", "object", "embed"}
+_SVG_ATTRS = {
+    "viewbox", "xmlns", "xmlns:xlink", "width", "height", "x", "y", "x1", "y1", "x2", "y2",
+    "cx", "cy", "r", "rx", "ry", "d", "points", "fill", "fill-opacity", "fill-rule", "stroke",
+    "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
+    "stroke-opacity", "opacity", "transform", "text-anchor", "dominant-baseline",
+    "alignment-baseline", "font-size", "font-weight", "font-family", "font-style", "dy", "dx",
+    "letter-spacing", "marker-end", "marker-start", "marker-mid", "markerwidth", "markerheight",
+    "refx", "refy", "orient", "markerunits", "id", "class", "offset", "stop-color",
+    "stop-opacity", "gradientunits", "gradienttransform", "patternunits", "preserveaspectratio",
+    "vector-effect", "href", "xlink:href", "clip-path", "clip-rule",
+}
+_SVG_CASE = {
+    "viewbox": "viewBox", "markerwidth": "markerWidth", "markerheight": "markerHeight",
+    "refx": "refX", "refy": "refY", "markerunits": "markerUnits",
+    "preserveaspectratio": "preserveAspectRatio", "gradientunits": "gradientUnits",
+    "gradienttransform": "gradientTransform", "patternunits": "patternUnits",
+    "lineargradient": "linearGradient", "radialgradient": "radialGradient",
+    "clippath": "clipPath", "foreignobject": "foreignObject", "xlink:href": "xlink:href",
+}
+
+
+class _SvgCleaner(HTMLParser):
+    """Allowlist-sanitize a model-authored SVG fragment."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list = []
+        self.skip = 0
+        self.has_svg = False
+
+    def _attrs(self, attrs) -> str:
+        safe = []
+        for k, v in attrs:
+            kl = str(k).lower()
+            if kl.startswith("on") or kl == "style":
+                continue
+            if kl not in _SVG_ATTRS and not kl.startswith("data-"):
+                continue
+            val = str(v if v is not None else "")
+            if kl in ("href", "xlink:href") and not val.startswith("#"):
+                continue
+            if re.search(r"javascript:|data:text/html|expression\(", val, re.I):
+                continue
+            name = _SVG_CASE.get(kl, kl)
+            safe.append(f' {name}="{_esc(val)}"')
+        return "".join(safe)
+
+    def _tag(self, tag: str) -> str:
+        low = tag.lower()
+        return _SVG_CASE.get(low, low)
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in _SVG_DROP_WITH_CONTENT:
+            self.skip += 1
+            return
+        if self.skip or t not in _SVG_TAGS:
+            return
+        if t == "svg":
+            self.has_svg = True
+        name = self._tag(t)
+        self.parts.append(f"<{name}{self._attrs(attrs)}" + ("/>" if t in _SVG_EMPTY else ">"))
+
+    def handle_startendtag(self, tag, attrs):
+        t = tag.lower()
+        if t in _SVG_DROP_WITH_CONTENT or self.skip or t not in _SVG_TAGS:
+            return
+        if t == "svg":
+            self.has_svg = True
+        self.parts.append(f"<{self._tag(t)}{self._attrs(attrs)}/>")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in _SVG_DROP_WITH_CONTENT:
+            if self.skip:
+                self.skip -= 1
+            return
+        if self.skip or t not in _SVG_TAGS or t in _SVG_EMPTY:
+            return
+        self.parts.append(f"</{self._tag(t)}>")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(_esc(data))
+
+
+def _sanitize_svg(markup: str) -> str:
+    """Return a safe inline SVG fragment, or '' when nothing usable remains."""
+    cleaner = _SvgCleaner()
+    try:
+        cleaner.feed(str(markup or ""))
+        cleaner.close()
+    except Exception:
+        return ""
+    cleaned = "".join(cleaner.parts).strip()
+    if not cleaner.has_svg or "</svg>" not in cleaned:
+        return ""
+    if not re.search(r"<(?:rect|path|line|circle|ellipse|polygon|polyline|text)\b", cleaned):
+        return ""
+    return cleaned
+
+
+_FRONT_MATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
+_ACCENTS = {
+    "blue": ("#1e4e8c", "#eff4fb"),
+    "red": ("#b83b2f", "#fdf2f0"),
+    "purple": ("#7d3c98", "#f7f2fb"),
+    "green": ("#1e7b4f", "#ecfdf3"),
+    "orange": ("#b45309", "#fff7ed"),
+    "teal": ("#0f766e", "#effcf9"),
+    "slate": ("#334155", "#f1f5f9"),
+}
+
+
+def _strip_front_matter(md_text: str) -> tuple:
+    """Split an optional leading front-matter block (`---` / key: value) from the body."""
+    text = str(md_text or "")
+    match = _FRONT_MATTER.match(text)
+    if not match:
+        return {}, text
+    meta: dict = {}
+    for line in match.group(1).splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            meta[key.strip().lower()] = value.strip().strip("\"'")
+    return meta, text[match.end():]
+
+
 def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
     """Practical markdown → HTML for free-form report bodies authored by the model.
 
@@ -8914,6 +9097,8 @@ def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
         if _MD_FENCE_LINE.match(s):
             return True
         if re.match(r"^#{1,6}\s+", s) or s.startswith(">"):
+            return True
+        if re.match(r"^:::\s*[A-Za-z][\w-]*\s*$", s) or re.match(r"^:::\s*$", s):
             return True
         if re.match(r"^[-*+]\s+", s) or re.match(r"^\d+[.)]\s+", s):
             return True
@@ -8943,6 +9128,11 @@ def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
                 buf.append(lines[i])
                 i += 1
             code = "\n".join(buf)
+            if lang == "svg":
+                clean_svg = _sanitize_svg(code)
+                out.append(f'<div class="svg-figure">{clean_svg}</div>' if clean_svg
+                           else f"<pre><code>{_esc(code)}</code></pre>")
+                continue
             if lang == "mermaid" and mermaid:
                 out.append(f'<pre class="mermaid">{_esc(code)}</pre>')
                 refs = [cid for cid in _referenced_clue_ids(code)
@@ -8962,6 +9152,20 @@ def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
             out.append(f"<h{level}>{inline(heading.group(2).strip())}</h{level}>")
             i += 1
             continue
+        container = re.match(r"^:::\s*([A-Za-z][\w-]*)\s*$", s)
+        if container:
+            kind = container.group(1).lower()
+            i += 1
+            buf = []
+            while i < total and not re.match(r"^:::\s*$", lines[i].strip()):
+                buf.append(lines[i])
+                i += 1
+            if i < total:
+                i += 1  # 跳过收尾 :::
+            inner = _md_to_html("\n".join(buf), mermaid=mermaid, clue_ids=clue_ids)
+            cls = _CONTAINER_CLASS.get(kind, "panel")
+            out.append(f'<div class="{cls}">{inner}</div>')
+            continue
         if re.match(r"^([-*_])(\s*\1){2,}$", s):
             out.append("<hr>")
             i += 1
@@ -8971,9 +9175,25 @@ def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
             while i < total and lines[i].strip().startswith(">"):
                 buf.append(re.sub(r"^\s*>\s?", "", lines[i]))
                 i += 1
-            out.append("<blockquote>" + _md_to_html("\n".join(buf), mermaid=mermaid,
-                                                    clue_ids=clue_ids)
-                       + "</blockquote>")
+            first = buf[0].strip() if buf else ""
+            alert = re.match(r"^\[!(WARN|CAUTION|IMPORTANT|KEY|SUMMARY|NOTE|TIP)\]\s*(.*)$",
+                             first, re.I)
+            if alert:
+                kind = _CALLOUT_KIND.get(alert.group(1).upper(), "note")
+                buf[0] = alert.group(2)
+                inner = _md_to_html("\n".join(buf), mermaid=mermaid, clue_ids=clue_ids)
+                out.append(f'<div class="callout callout-{kind}">{inner}</div>')
+                continue
+            meta_line = ""
+            while buf and not buf[-1].strip():
+                buf.pop()
+            if buf and re.match(r"^\s*(?:——|—|--|–)\s+", buf[-1]):
+                meta_line = re.sub(r"^\s*(?:——|—|--|–)\s+", "", buf[-1]).strip()
+                buf = buf[:-1]
+            inner = _md_to_html("\n".join(buf), mermaid=mermaid, clue_ids=clue_ids)
+            if meta_line:
+                inner += f'<div class="quote-meta">{inline(meta_line)}</div>'
+            out.append("<blockquote>" + inner + "</blockquote>")
             continue
         if "|" in s and i + 1 < total and _is_table_sep(lines[i + 1]):
             header = _split_table_cells(s)
@@ -9025,7 +9245,7 @@ def _md_to_html(md_text: str, mermaid: bool = False, clue_ids=None) -> str:
 
 def _md_title(md_text: str) -> str:
     """First H1 of a markdown body, stripped of inline emphasis markers."""
-    for line in str(md_text or "").splitlines():
+    for line in _strip_front_matter(md_text)[1].splitlines():
         match = re.match(r"^#\s+(.*)$", line.strip())
         if match:
             return re.sub(r"[*`]", "", match.group(1)).strip()
@@ -9231,18 +9451,24 @@ def _freeform_html(title: str, md_text: str, mermaid_js: str = "",
     """
     clues = [c for c in (evidence_clues or []) if str(c.get("id") or "").strip().isdigit()]
     clue_ids = {int(c["id"]) for c in clues}
-    clean_md, warnings = _sanitize_mermaid_blocks(md_text)
-    doc_title = (title or "").strip() or _md_title(clean_md) or "报告"
+    meta, clean_md = _strip_front_matter(md_text)
+    clean_md, warnings = _sanitize_mermaid_blocks(clean_md)
+    doc_title = ((title or "").strip() or str(meta.get("title") or "").strip()
+                 or _md_title(clean_md) or "报告")
     has_mermaid = bool(mermaid_js) and bool(re.search(r"^```mermaid", clean_md, re.M | re.I))
     body_html = _md_to_html(clean_md, mermaid=has_mermaid, clue_ids=clue_ids or None)
     if clues:
         body_html += _evidence_index_html(clues)
     body_html = _with_toc(body_html)
+    accent = _ACCENTS.get(str(meta.get("accent") or "").strip().lower())
+    accent_css = (f":root{{--accent:{accent[0]};--accent-soft:{accent[1]}}}" if accent else "")
     parts = [
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
         f"<title>{_esc(doc_title)}</title>",
-        f"<style>{_FREEFORM_CSS}</style></head><body><div class=\"doc\">",
+        f"<style>{_FREEFORM_CSS}</style>",
+        f"<style>{accent_css}</style>" if accent_css else "",
+        f'</head><body><div class="doc">',
         body_html,
         "</div>",
     ]
@@ -9331,8 +9557,12 @@ def _op_export_report(req: dict) -> dict:
     content = str(request.get("content") or "").replace("\r\n", "\n").strip()
     title = str(request.get("title") or "").strip()
     custom_mode = content != ""
-    if custom_mode and title and not re.match(r"^#\s", content):
-        content = f"# {title}\n\n{content}"
+    if custom_mode and title:
+        fm, body = _strip_front_matter(content)
+        head = content[:len(content) - len(body)]
+        if not re.match(r"^\s*#\s", body):
+            head = (head.rstrip("\n") + "\n\n") if head else ""
+            content = f"{head}# {title}\n\n{body.lstrip(chr(10))}"
     doc_title = title or (_md_title(content) if custom_mode else "")
 
     report = {}
