@@ -31,7 +31,6 @@ export interface ExpertRow {
   name: string
   profession: string
   description: string
-  quickPrompts: string[]
   promptMd: string
   match: { moduleFamilies: string[], keywords: string[] }
   builtin: boolean

@@ -779,7 +779,6 @@ interface ExpertRowView {
   version: number
   knowledge: KnowledgeEntryView[]
   match: { moduleFamilies: string[], keywords: string[] }
-  quickPrompts: string[]
   promptMd: string
   builtin: boolean
   /** 研判结束自动归纳（L3）；undefined 视为 true。 */
@@ -802,7 +801,7 @@ type ExpertSheet = { kind: 'none' } | { kind: 'edit', expert: ExpertRowView } | 
 type DetailSheet = { kind: 'none' } | { kind: 'open', id: string }
 const EMPTY_EXPERT: ExpertRowView = {
   id: '', name: '', profession: '', description: '', category: '', version: 1, knowledge: [],
-  match: { moduleFamilies: [], keywords: [] }, quickPrompts: [''],
+  match: { moduleFamilies: [], keywords: [] },
   promptMd: '', builtin: false, autoIngest: true,
 }
 /** Draft for a brand-new knowledge entry (empty id marks op:'add'). */
@@ -832,7 +831,6 @@ function toRowView(raw: Partial<ExpertRowView> & Record<string, unknown>): Exper
       moduleFamilies: Array.isArray(match.moduleFamilies) ? match.moduleFamilies : [],
       keywords: Array.isArray(match.keywords) ? match.keywords : [],
     },
-    quickPrompts: Array.isArray(raw.quickPrompts) ? raw.quickPrompts : [],
     promptMd: String(raw.promptMd ?? ''),
     builtin: raw.builtin === true,
     autoIngest: raw.autoIngest === false ? false : true,
@@ -985,8 +983,6 @@ function ExpertEditor(props: {
 
   const patch = (p: Partial<ExpertRowView>): void => setDraft(prev => ({ ...prev, ...p }))
   const idReadOnly = !isCreate
-  const normalizeQuick = (): string[] =>
-    draft.quickPrompts.map(line => line.trim()).filter(line => line.length > 0)
   /** 第一步保存：编辑模式直接落库生效；新建模式落库后进入第 2 步。 */
   const saveBasic = async (): Promise<void> => {
     if (busy) return
@@ -999,7 +995,7 @@ function ExpertEditor(props: {
       id = slug.length > 0 ? slug : `expert-${Date.now().toString(36)}`
     }
     setLocalError('')
-    const next: ExpertRowView = { ...draft, name, id, quickPrompts: normalizeQuick() }
+    const next: ExpertRowView = { ...draft, name, id }
     setDraft(next)
     // 服务端错误回显在编辑器内（面板级错误会被遮罩挡住）。
     const failure = await onSave(next)
@@ -1108,12 +1104,6 @@ function ExpertEditor(props: {
       <label style={{ fontSize: 12 }}>{t('expertDesc')}
         <input style={{ ...inputStyle, marginTop: 4 }} value={draft.description}
           onChange={e => patch({ description: e.target.value })} />
-      </label>
-      <label style={{ fontSize: 12 }}>{t('expertQuickTitle')}
-        <span style={{ marginLeft: 6, fontWeight: 400, color: 'var(--fg-secondary,#6b7280)' }}>{t('expertQuickHint')}</span>
-        <textarea style={{ ...inputStyle, height: 72, marginTop: 4, padding: 8, lineHeight: 1.6, resize: 'vertical' }}
-          value={draft.quickPrompts.join('\n')} placeholder={'研判该数据源的资金流向\n核查可疑链路的关联账户'}
-          onChange={e => patch({ quickPrompts: e.target.value.split('\n') })} />
       </label>
       <label style={{ fontSize: 12, display: 'flex', alignItems: 'flex-start', gap: 8 }}>
         <input type="checkbox" style={{ marginTop: 2 }} checked={draft.autoIngest !== false}

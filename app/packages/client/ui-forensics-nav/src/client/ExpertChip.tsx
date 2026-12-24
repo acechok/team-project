@@ -10,10 +10,6 @@
  * (and cross-tab `storage` events), so the capsule stays in sync with
  * `/expert` selections.
  *
- * Quick prompts (C9): a bound expert's `quickPrompts` (≤4) render as chips
- * above the composer row; clicking one fills the composer draft in place
- * (never auto-sends). The row disappears with the binding.
- *
  * Knowledge-ingest surfaces:
  * - menu entry「沉淀本次研判经验」opens the wizard with step 1 pre-filled;
  * - one-click capsule「✨ 归纳本次」(bound + non-trivial transcript) jumps
@@ -63,11 +59,6 @@ export interface ExpertChipInjected {
    * knowledge-ingest wizard; best-effort, empty when history is unreadable.
    */
   readTranscript: () => string
-  /**
-   * Fill the composer draft with one quick prompt (C9). Best-effort: a
-   * non-retained session scope (composer torn down) resolves to false.
-   */
-  fillDraft: (text: string) => boolean
 }
 
 /** Session event entry shape we need for transcript extraction (loose view). */
@@ -303,30 +294,6 @@ const styles = {
     lineHeight: '18px',
     userSelect: 'none',
   } satisfies CSSProperties,
-  // C9 快捷指令：chip 绝对定位悬浮在工具行上方（root 是 position:relative），
-  // 第 N 枚向下错开 30px 形成纵向队列；不挤占工具行布局。
-  quickChip: {
-    position: 'absolute',
-    bottom: '100%',
-    left: 0,
-    zIndex: 5,
-    display: 'inline-flex',
-    alignItems: 'center',
-    maxWidth: 420,
-    height: 24,
-    padding: '0 10px',
-    border: '1px solid var(--dsw-alias-line-secondary, rgba(0,0,0,.12))',
-    borderRadius: 999,
-    background: 'var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.04))',
-    color: 'var(--dsw-alias-label-secondary)',
-    font: 'inherit',
-    fontSize: 12,
-    lineHeight: '16px',
-    cursor: 'pointer',
-    overflow: 'hidden',
-    whiteSpace: 'nowrap',
-    textOverflow: 'ellipsis',
-  } satisfies CSSProperties,
 } as const
 
 /** Register the expert capsule into the composer tool-row right seat. */
@@ -364,25 +331,13 @@ export function registerExpertChip(ctx: ClientContext): void {
             return ''
           }
         },
-        fillDraft: (text: string): boolean => {
-          try {
-            // The composer draft lives on the conversation service's per-session
-            // input facade; resolve through the retained session binding.
-            const binding = scope.sessions?.binding(sessionId)
-            if (binding === undefined) return false
-            scope.conversation.input.for(binding.ctx).setDraft(text)
-            return true
-          } catch {
-            return false
-          }
-        },
       }),
     }, ExpertChip))
   })
 }
 
 /** Avatar capsule for the bound expert; hidden when none is bound. */
-export function ExpertChip({ bound, subscribe, catalogue, bind, readTranscript, fillDraft, sessionId, t }: ExpertChipProps) {
+export function ExpertChip({ bound, subscribe, catalogue, bind, readTranscript, sessionId, t }: ExpertChipProps) {
   const id = useId()
   const current = useSyncExternalStore(subscribe, bound, bound)
   const [rows, setRows] = useState<readonly ExpertRow[]>([])
@@ -557,19 +512,6 @@ export function ExpertChip({ bound, subscribe, catalogue, bind, readTranscript, 
 
   return (
     <div style={styles.root} onKeyDown={onKeyDown}>
-      {/* C9 快捷指令：绑定专家的 quickPrompts（≤4）以 chips 悬浮在工具行上方，
-          点击填充草稿不发送；未绑定或专家无 quickPrompts 时不渲染。 */}
-      {(activeRow?.quickPrompts ?? []).slice(0, 4).map((prompt, index) => (
-        prompt.trim().length === 0 ? null : (
-          <button
-            key={`quick-${index}`}
-            type='button'
-            style={{ ...styles.quickChip, bottom: `calc(100% + ${(3 - index) * 30}px)` } as CSSProperties}
-            title={prompt}
-            onClick={() => { fillDraft(prompt) }}
-          >{prompt}</button>
-        )
-      ))}
       <button
         ref={triggerRef}
         type='button'
