@@ -141,6 +141,11 @@ const EXPORT_REPORT_DESCRIPTION =
   + 'tone and emphasis follow that request — NEVER fall back to a fixed 「电子数据线索分析报告」 skeleton, and do not dump '
   + 'the whole clue library unless the user asked for a full-library report. Cite evidence with record_id / verbatim quotes '
   + 'as usual; include ```mermaid diagrams when helpful. '
+  + 'Make it READABLE at a glance: open with a short 核心结论/要点 summary (3–5 bullets) before the detailed sections; '
+  + 'use descriptive headings and short paragraphs; keep tables to ≤5 columns with short headers and concise cells '
+  + '(move long quotes to bullets below the table instead of cramming every fact into one cell; split very long tables); '
+  + 'bold key findings. Keep mermaid diagrams legible: ≤20 nodes, short 1–2 line labels; split a large network into an '
+  + 'overview diagram plus per-layer diagrams or a table. ' 
   + '`title` sets the document title (optional; otherwise the first heading is used). '
   + '`format`: "html" for a deliverable a person reads (self-contained styled page, opens offline, Ctrl+P → PDF), '
   + '"markdown" for pasting into Word/mail, "json" for machine use. '
@@ -1010,9 +1015,11 @@ function registerBcpTools(ctx: Context): void {
         type: 'string',
         description: 'The complete report body in Markdown, authored for the user\'s actual request — this is the '
           + 'content of the file, not limited to any fixed template. Structure, headings, length and style follow '
-          + 'what the user asked. When provided, format only chooses the container (markdown as-is / styled HTML page '
-          + '/ JSON with {title, content}); the fixed clue-library template is NOT used. Omit only when the user '
-          + 'explicitly wants the standard full-library report.',
+          + 'what the user asked. Make it readable: conclusions first (3–5 bullet summary), descriptive headings, '
+          + 'tables ≤5 columns with concise cells, mermaid diagrams ≤20 nodes with short labels. When provided, '
+          + 'format only chooses the container (markdown as-is / styled HTML page / JSON with {title, content}); '
+          + 'the fixed clue-library template is NOT used. Omit only when the user explicitly wants the standard '
+          + 'full-library report.',
       },
       format: {
         type: 'string',

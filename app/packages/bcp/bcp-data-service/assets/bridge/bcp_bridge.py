@@ -8693,37 +8693,72 @@ def _report_html(task_id: str, report: dict, clues: list, chains: list,
 
 
 _FREEFORM_CSS = """
-:root{--ink:#1f2937;--ink2:#4b5563;--ink3:#6b7280;--line:#e5e7eb;--paper:#fff;--soft:#f8fafc;--accent:#1e4e8c}
+:root{--ink:#1f2937;--ink2:#475569;--ink3:#64748b;--line:#e2e8f0;--paper:#fff;--soft:#f8fafc;
+  --accent:#1e4e8c;--accent-soft:#eff4fb;--zebra:#fafbfd}
 *{box-sizing:border-box}
-body{margin:0;background:#f5f6f8;color:var(--ink);
-  font:15px/1.8 "Microsoft YaHei","PingFang SC","Hiragino Sans GB","Source Han Sans SC",sans-serif;}
-.doc{max-width:980px;margin:0 auto;background:var(--paper);padding:48px 56px 56px;
-  box-shadow:0 1px 3px rgba(16,24,40,.07);word-break:break-word}
-h1{font-size:26px;line-height:1.35;margin:0 0 18px;padding-bottom:12px;border-bottom:2px solid var(--line)}
-h2{font-size:21px;line-height:1.45;margin:34px 0 14px;padding-left:11px;border-left:4px solid var(--accent);
+html{scroll-behavior:smooth}
+body{margin:0;background:#eef1f5;color:var(--ink);
+  font:15.5px/1.85 "Microsoft YaHei","PingFang SC","Hiragino Sans GB","Source Han Sans SC",sans-serif;
+  -webkit-font-smoothing:antialiased}
+.doc{max-width:1000px;margin:24px auto;background:var(--paper);padding:44px 56px 52px;
+  border-radius:10px;box-shadow:0 1px 3px rgba(16,24,40,.08),0 10px 30px rgba(16,24,40,.04);
+  overflow-wrap:anywhere}
+h1{font-size:26px;line-height:1.4;margin:0 0 14px;padding-bottom:14px;border-bottom:2px solid var(--accent);
+  letter-spacing:.2px}
+h2{font-size:20px;line-height:1.5;margin:40px 0 14px;padding:2px 0 2px 12px;border-left:4px solid var(--accent);
+  color:#111827;break-after:avoid;page-break-after:avoid}
+h3{font-size:16.5px;line-height:1.5;margin:28px 0 10px;color:var(--accent);
   break-after:avoid;page-break-after:avoid}
-h3{font-size:17px;margin:26px 0 10px;color:var(--ink)}
 h4,h5,h6{font-size:15px;margin:20px 0 8px;color:var(--ink2)}
 p{margin:10px 0}
-ul,ol{margin:8px 0 12px;padding-left:26px}
-li{margin:4px 0}
-blockquote{margin:12px 0;padding:8px 14px;border-left:3px solid var(--line);background:var(--soft);
-  color:var(--ink2)}
+ul,ol{margin:8px 0 14px;padding-left:26px}
+li{margin:6px 0}
+li>ul,li>ol{margin:4px 0}
+strong{color:#0f172a}
+blockquote{margin:14px 0;padding:10px 16px;border-left:3px solid var(--accent);background:var(--accent-soft);
+  color:var(--ink2);border-radius:0 6px 6px 0}
 blockquote p{margin:4px 0}
 code{font-family:ui-monospace,Consolas,monospace;font-size:12.8px;background:#f1f5f9;padding:1px 5px;
-  border-radius:4px}
-pre{margin:12px 0;padding:12px 14px;background:#f3f5f8;border:1px solid var(--line);border-radius:7px;
-  overflow-x:auto}
-pre code{background:none;padding:0;font-size:12.3px;line-height:1.75;white-space:pre}
-pre.mermaid{background:#fbfcfd;text-align:center;white-space:pre-wrap;border-radius:8px}
-pre.mermaid svg{max-width:100%;height:auto}
-table{border-collapse:collapse;width:100%;margin:14px 0;font-size:13.8px}
-th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
-th{background:var(--soft);font-weight:600}
-hr{border:none;border-top:1px solid var(--line);margin:24px 0}
-a{color:var(--accent);word-break:break-all}
-@media print{body{background:#fff}.doc{box-shadow:none;max-width:none;padding:0}
-  h2{break-after:avoid;page-break-after:avoid}}
+  border-radius:4px;color:#0f172a}
+pre{margin:14px 0;padding:12px 14px;background:#f3f5f8;border:1px solid var(--line);border-radius:7px;
+  overflow-x:auto;line-height:1.7}
+pre code{background:none;padding:0;font-size:12.3px;line-height:1.7;white-space:pre}
+pre.mermaid{background:#fbfcfe;border:1px solid var(--line);text-align:center;white-space:pre-wrap;
+  border-radius:8px;padding:16px 12px;overflow:auto}
+pre.mermaid svg{max-width:none !important;height:auto}
+.table-wrap{margin:14px 0;overflow-x:auto;border:1px solid var(--line);border-radius:8px}
+table{border-collapse:collapse;width:100%;font-size:13.5px;line-height:1.65;margin:0}
+th,td{border-bottom:1px solid var(--line);border-right:1px solid var(--line);padding:8px 12px;
+  text-align:left;vertical-align:top;min-width:5.5em;overflow-wrap:anywhere}
+th:last-child,td:last-child{border-right:none}
+tbody tr:last-child td{border-bottom:none}
+thead th{background:#f1f5f9;color:#0f172a;font-weight:600;white-space:nowrap}
+tbody tr:nth-child(even){background:var(--zebra)}
+tbody tr:hover{background:#f3f7fc}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(30,78,140,.25)}
+.toc{margin:18px 0 26px;padding:14px 18px 12px;background:var(--soft);border:1px solid var(--line);
+  border-radius:8px;font-size:13.5px;line-height:1.7}
+.toc-title{font-weight:700;color:var(--ink2);margin-bottom:6px;font-size:13px;letter-spacing:.6px}
+.toc ol{list-style:none;margin:0;padding:0;columns:2;column-gap:28px}
+.toc li{break-inside:avoid;margin:2px 0;padding:0}
+.toc li.lv3{padding-left:14px;font-size:13px;color:var(--ink2)}
+.toc a{color:var(--ink2);border:none;display:inline-block;padding:1px 0}
+.toc a:hover{color:var(--accent)}
+@media (max-width:760px){.doc{margin:0;border-radius:0;padding:26px 20px 34px}.toc ol{columns:1}}
+@page{margin:14mm 12mm}
+@media print{body{background:#fff;font-size:11pt}
+  .doc{max-width:none;margin:0;padding:0;box-shadow:none;border-radius:0}
+  .toc{break-inside:avoid}
+  h2,h3,h4{break-after:avoid;page-break-after:avoid}
+  tr{break-inside:avoid;page-break-inside:avoid}
+  thead{display:table-header-group}
+  .table-wrap{overflow:visible;border:none}
+  table{font-size:9.5pt}
+  th,td{border-color:#cbd5e1;min-width:0}
+  pre.mermaid{overflow:visible;break-inside:avoid}
+  pre{overflow:visible;white-space:pre-wrap;word-break:break-all}
+  a{color:inherit;border:none}}
 """
 
 _MD_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$")
@@ -8859,8 +8894,8 @@ def _md_to_html(md_text: str, mermaid: bool = False) -> str:
             body_html = "".join(
                 "<tr>" + "".join(f"<td>{_md_inline(cell)}</td>" for cell in row) + "</tr>"
                 for row in rows)
-            out.append(f"<table><thead><tr>{head_html}</tr></thead>"
-                       f"<tbody>{body_html}</tbody></table>")
+            out.append(f'<div class="table-wrap"><table><thead><tr>{head_html}</tr></thead>'
+                       f"<tbody>{body_html}</tbody></table></div>")
             continue
         unordered = re.match(r"^\s*[-*+]\s+(.*)$", line)
         ordered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
@@ -8905,22 +8940,59 @@ def _md_title(md_text: str) -> str:
     return ""
 
 
+_TOC_HEADING = re.compile(r"<h([23])>(.*?)</h\1>")
+
+
+def _with_toc(html: str) -> str:
+    """Add stable anchors to h2/h3 and prepend a TOC when the report is long enough.
+
+    Content-driven only: the outline is derived from whatever headings the
+    model wrote — never from a fixed report skeleton. Short documents are
+    returned unchanged without a TOC.
+    """
+    items: list = []
+
+    def repl(match: "re.Match[str]") -> str:
+        level, inner = match.group(1), match.group(2)
+        html_id = f"sec-{len(items) + 1}"
+        text = re.sub(r"<[^>]+>", "", inner).strip()
+        items.append((level, html_id, text))
+        return f'<h{level} id="{html_id}">{inner}</h{level}>'
+
+    marked = _TOC_HEADING.sub(repl, html)
+    if len(items) < 3:
+        return html
+    entries = []
+    for level, html_id, text in items:
+        cls = ' class="lv3"' if level == "3" else ""
+        entries.append(f'<li{cls}><a href="#{html_id}">{text}</a></li>')
+    toc = ('<nav class="toc" aria-label="目录"><div class="toc-title">目录</div><ol>'
+           + "".join(entries) + "</ol></nav>")
+    head = re.match(r"^\s*(<h1[^>]*>.*?</h1>)", marked, flags=re.S)
+    if head:
+        return marked[:head.end()] + toc + marked[head.end():]
+    return toc + marked
+
+
 def _freeform_html(title: str, md_text: str, mermaid_js: str = "") -> tuple:
     """Wrap model-authored markdown in a self-contained, print-ready HTML file.
 
     No fixed report skeleton (no cover/TOC/KPI/clue-library appendix): the
     document is exactly the content the model wrote for the user's request,
-    only styled for reading and printing. Returns (html, mermaid_warnings).
+    only styled for reading and printing (plus an auto outline built from the
+    document's own headings when there are enough sections).
+    Returns (html, mermaid_warnings).
     """
     clean_md, warnings = _sanitize_mermaid_blocks(md_text)
     doc_title = (title or "").strip() or _md_title(clean_md) or "报告"
     has_mermaid = bool(mermaid_js) and bool(re.search(r"^```mermaid", clean_md, re.M | re.I))
+    body_html = _with_toc(_md_to_html(clean_md, mermaid=has_mermaid))
     parts = [
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
         f"<title>{_esc(doc_title)}</title>",
         f"<style>{_FREEFORM_CSS}</style></head><body><div class=\"doc\">",
-        _md_to_html(clean_md, mermaid=has_mermaid),
+        body_html,
         "</div>",
     ]
     if has_mermaid:
@@ -8928,7 +9000,10 @@ def _freeform_html(title: str, md_text: str, mermaid_js: str = "") -> tuple:
             "<script>" + mermaid_js + "</script>"
             "<script>mermaid.initialize({startOnLoad:true,theme:'neutral',"
             "securityLevel:'strict',fontFamily:'inherit',"
-            "flowchart:{htmlLabels:false}});</script>")
+            "flowchart:{htmlLabels:false,useMaxWidth:false},"
+            "sequence:{useMaxWidth:false},class:{useMaxWidth:false},"
+            "state:{useMaxWidth:false},er:{useMaxWidth:false},"
+            "gantt:{useMaxWidth:false},pie:{useMaxWidth:false}});</script>")
     for warning in warnings:
         parts.append(f"<!-- mermaid-warning: {_esc(warning)} -->")
     parts.append("</body></html>")
